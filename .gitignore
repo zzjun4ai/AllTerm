@@ -1,7 +1,5 @@
-node_modules/
 release/
 target/
 *.log
 __pycache__/
 docs/acceptance-0.3.0/
-tests/rdp-server/target/

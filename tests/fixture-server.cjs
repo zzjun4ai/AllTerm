@@ -1,2 +1,0 @@
-const {fixture}=require('./fixture.cjs');
-(async()=>{const f=await fixture(process.argv[2]?JSON.parse(process.argv[2]):{});process.stdout.write(JSON.stringify({root:f.root,keyPath:f.keyPath,edKeyPath:f.edKeyPath,slowKeyPaths:f.slowKeyPaths,port:f.port,fingerprint:f.fingerprint})+'\n');process.stdin.once('data',async()=>{await f.close();process.exit();});})().catch(e=>{console.error(e);process.exit(1);});
