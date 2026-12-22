@@ -7,9 +7,22 @@ use crate::rdp::RdpPaneView;
 use crate::terminal::{OpenCredentials, SessionStatus, TerminalPaneView};
 use crate::theme;
 use crate::tooltip::{tip, tip_key};
+use crate::ui::status_bar::render_status_bar;
+use crate::ui::titlebar::render_titlebar;
+use crate::ui::update_dialog::render_update_dialog;
+use crate::ui::widgets::{
+    ctx_menu_item, form_field, form_field_err, input_caret, modal_backdrop, rail_icon_btn,
+    setting_pill, setting_row, RailBtnProps,
+};
 use crate::vnc::VncPaneView;
 use allterm_core::store::{connection_chain, encrypt, Preferences, Profile, Protocol};
+use allterm_core::telemetry::current_process_memory_mb;
 use allterm_core::tunnels;
+use allterm_core::updater::{
+    apply_binary_update, download_and_verify, fetch_candidate_releases, resolve_components,
+    CheckResult, GhRelease, SelectableComponent, UpdateChannel, UpdaterConfig, CURRENT_VERSION,
+};
+use allterm_core::webdav::{run_auto_upload_loop, SyncTrigger};
 use serde_json::Value;
 use gpui::{
     div, prelude::*, px, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -30,6 +43,7 @@ pub enum SettingsTab {
     Appearance,
     Terminal,
     Sync,
+    Updates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +72,7 @@ pub enum ActiveInputField {
     TunnelListenPort,
     TunnelTargetHost,
     TunnelTargetPort,
+    UpdaterMirror,
 }
 
 #[derive(Clone)]
@@ -236,6 +251,7 @@ pub struct AllTermApp {
     pub tabs: Vec<TabGroup>,
     pub active_tab: Option<String>,
     pub focused_pane: Option<String>,
+    pub pending_focus_pane: Option<String>,
     pub monitor_view: Entity<MonitorView>,
     pub files_view: Entity<FilesView>,
     pub aux_open: bool,
@@ -263,7 +279,21 @@ pub struct AllTermApp {
     pub webdav_user: String,
     pub webdav_pass: String,
     pub webdav_e2ee_pass: String,
+    pub webdav_auto_upload: bool,
+    pub webdav_conflict_policy: String,
     pub webdav_status: Option<String>,
+    pub sync_tx: tokio::sync::mpsc::Sender<SyncTrigger>,
+    pub updater_cfg: UpdaterConfig,
+    pub updater_mirror_input: String,
+    pub update_releases: Vec<GhRelease>,
+    pub update_selected_idx: usize,
+    pub update_components: Vec<SelectableComponent>,
+    pub update_dialog_open: bool,
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_progress: (u64, u64),
+    pub update_status: Option<String>,
+    pub cached_ram_mb: Option<u64>,
     pub tunnels_session: Option<String>,
     pub tunnel_rules: Vec<Value>,
     pub tunnel_listen_port: String,
@@ -286,6 +316,57 @@ impl AllTermApp {
             .set_concurrency(prefs.transfer_concurrency as usize);
         let monitor_view = cx.new(|_| MonitorView::new(bridge.clone()));
         let files_view = cx.new(|cx| FilesView::new(bridge.clone(), cx));
+        let updater_cfg = UpdaterConfig::load(&bridge.core.paths.updater_file());
+        let updater_mirror_input = updater_cfg.mirror_prefix.clone().unwrap_or_default();
+
+        // Trailing-edge debounced WebDAV auto-upload scheduler (06-webdav-auto-sync.md)
+        let (sync_tx, sync_rx) = tokio::sync::mpsc::channel::<SyncTrigger>(16);
+        let debounce_secs = dav_cfg.as_ref().map(|d| d.debounce_secs).unwrap_or(3);
+        let interval_mins = dav_cfg.as_ref().map(|d| d.interval_mins).unwrap_or(15);
+        let sync_bridge = bridge.clone();
+        bridge.spawn_tokio(async move {
+            run_auto_upload_loop(sync_rx, debounce_secs, interval_mins, move || {
+                let b = sync_bridge.clone();
+                async move {
+                    let _ = b
+                        .core
+                        .dav
+                        .auto_upload(b.core.store.clone(), Some(&b.core.paths.conflicts_dir), None)
+                        .await;
+                }
+            })
+            .await;
+        });
+
+        // Startup GitHub Release update check (ETag conditional request, 07-github-selective-update.md)
+        if updater_cfg.auto_check {
+            let upd_cfg = updater_cfg.clone();
+            let upd_bridge = bridge.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            bridge.spawn_tokio(async move {
+                let res = fetch_candidate_releases(CURRENT_VERSION, &upd_cfg).await;
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(CheckResult::Available { releases, new_etag })) = rx.await {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(etag) = new_etag {
+                            app.updater_cfg.last_etag = Some(etag);
+                            let _ = app
+                                .updater_cfg
+                                .save(&upd_bridge.core.paths.updater_file());
+                        }
+                        if let Some(first) = releases.first() {
+                            app.update_components = resolve_components(first, None);
+                        }
+                        app.update_releases = releases;
+                        app.update_selected_idx = 0;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
 
         // Lightweight 10s auto-poll ticker (collects when full Monitor view OR right-side compact Monitor panel is open).
         let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -302,6 +383,11 @@ impl AllTermApp {
         cx.spawn(async move |this, cx| {
             while tick_rx.recv().await.is_some() {
                 let res = this.update(cx, |app, cx| {
+                    let ram = current_process_memory_mb();
+                    if ram != app.cached_ram_mb {
+                        app.cached_ram_mb = ram;
+                        cx.notify();
+                    }
                     let (auto_poll, collecting, selected) = {
                         let mv = app.monitor_view.read(cx);
                         (mv.auto_poll, mv.collecting, mv.selected_server_id.clone())
@@ -343,6 +429,7 @@ impl AllTermApp {
             tabs: Vec::new(),
             active_tab: None,
             focused_pane: None,
+            pending_focus_pane: None,
             monitor_view,
             files_view,
             aux_open: false,
@@ -370,7 +457,24 @@ impl AllTermApp {
             webdav_user: dav_cfg.as_ref().map(|d| d.username.clone()).unwrap_or_default(),
             webdav_pass: String::new(),
             webdav_e2ee_pass: String::new(),
+            webdav_auto_upload: dav_cfg.as_ref().map(|d| d.auto_upload).unwrap_or(false),
+            webdav_conflict_policy: dav_cfg
+                .as_ref()
+                .map(|d| d.conflict_policy.clone())
+                .unwrap_or_else(|| "keep_both".into()),
             webdav_status: None,
+            sync_tx,
+            updater_cfg,
+            updater_mirror_input,
+            update_releases: Vec::new(),
+            update_selected_idx: 0,
+            update_components: Vec::new(),
+            update_dialog_open: false,
+            update_checking: false,
+            update_downloading: false,
+            update_progress: (0, 0),
+            update_status: None,
+            cached_ram_mb: current_process_memory_mb(),
             tunnels_session: None,
             tunnel_rules: Vec::new(),
             tunnel_listen_port: "0".into(),
@@ -383,6 +487,183 @@ impl AllTermApp {
 
     pub fn reload_profiles(&mut self) {
         self.profiles = self.bridge.core.store.read().profiles;
+    }
+
+    pub fn trigger_auto_sync(&self) {
+        if self.webdav_auto_upload && !self.webdav_url.trim().is_empty() {
+            self.bridge.core.dav.mark_pending();
+            let _ = self.sync_tx.try_send(SyncTrigger::LocalChanged);
+        }
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = Some(tr("正在检查 GitHub 更新...", "Checking GitHub releases...").into());
+        }
+        cx.notify();
+
+        let mut cfg = self.updater_cfg.clone();
+        if manual {
+            cfg.last_etag = None;
+        }
+        let bridge = self.bridge.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.bridge.spawn_tokio(async move {
+            let res = fetch_candidate_releases(CURRENT_VERSION, &cfg).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.update_checking = false;
+                    match res {
+                        Ok(CheckResult::Available { releases, new_etag }) => {
+                            if let Some(etag) = new_etag {
+                                app.updater_cfg.last_etag = Some(etag);
+                                let _ = app.updater_cfg.save(&bridge.core.paths.updater_file());
+                            }
+                            if let Some(first) = releases.first() {
+                                app.update_components = resolve_components(first, None);
+                            }
+                            app.update_releases = releases;
+                            app.update_selected_idx = 0;
+                            app.update_status = None;
+                            if manual {
+                                app.update_dialog_open = true;
+                            }
+                        }
+                        Ok(CheckResult::UpToDate) | Ok(CheckResult::NotModified) => {
+                            app.update_status = Some(
+                                tr("当前已是最新版本", "You are already on the latest version")
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            app.update_status = Some(e);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_update_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(rel) = self.update_releases.get(self.update_selected_idx) {
+            self.update_components = resolve_components(rel, None);
+        }
+        self.update_dialog_open = true;
+        cx.notify();
+    }
+
+    pub fn select_update_release(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.update_releases.len() {
+            self.update_selected_idx = idx;
+            self.update_components = resolve_components(&self.update_releases[idx], None);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_update_component(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(c) = self.update_components.iter_mut().find(|c| c.id == id && !c.required) {
+            c.checked = !c.checked;
+            cx.notify();
+        }
+    }
+
+    pub fn skip_current_update(&mut self, tag: &str, cx: &mut Context<Self>) {
+        self.updater_cfg.skip_version(tag);
+        let _ = self
+            .updater_cfg
+            .save(&self.bridge.core.paths.updater_file());
+        self.update_releases.retain(|r| r.tag_name != tag);
+        self.update_dialog_open = false;
+        self.show_toast(format!("已跳过版本 {tag}"), cx);
+        cx.notify();
+    }
+
+    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let selected: Vec<SelectableComponent> = self
+            .update_components
+            .iter()
+            .filter(|c| c.checked)
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            self.update_status = Some(tr("未选择任何可下载的更新模块", "No component selected").into());
+            cx.notify();
+            return;
+        }
+        self.update_downloading = true;
+        self.update_progress = (0, 0);
+        self.update_status = Some(tr("开始下载更新包...", "Starting download...").into());
+        cx.notify();
+
+        let mirror = self.updater_cfg.mirror_prefix.clone();
+        let staging = self.bridge.core.paths.updates_staging_dir();
+        let backup = self.bridge.core.paths.updates_backup_dir();
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+
+        self.bridge.spawn_tokio(async move {
+            let res: Result<String, String> = async {
+                for comp in selected {
+                    let fname = comp
+                        .url
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("allterm-update.bin");
+                    let dest = staging.join(fname);
+                    let ptx = prog_tx.clone();
+                    download_and_verify(
+                        &comp.url,
+                        mirror.as_deref(),
+                        &dest,
+                        comp.sha256.as_deref(),
+                        move |done, total| {
+                            let _ = ptx.send((done, total));
+                        },
+                    )
+                    .await?;
+                    if comp.id == "core" && fname.to_ascii_lowercase().ends_with(".exe") {
+                        apply_binary_update(&dest, &backup)?;
+                    }
+                }
+                Ok(tr("更新包已下载并校验完成，重启 AllTerm 即可生效", "Update verified. Restart AllTerm to apply.").to_string())
+            }
+            .await;
+            let _ = done_tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some((done, total)) = prog_rx.recv().await {
+                if this
+                    .update(cx, |app, cx| {
+                        app.update_progress = (done, total);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if let Ok(res) = done_rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.update_downloading = false;
+                    match res {
+                        Ok(msg) => app.update_status = Some(msg),
+                        Err(e) => app.update_status = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -455,6 +736,7 @@ impl AllTermApp {
         }) {
             Ok(()) => {
                 self.reload_profiles();
+                self.trigger_auto_sync();
                 self.show_toast(format!("已复制连接：{name}"), cx);
             }
             Err(e) => {
@@ -483,6 +765,7 @@ impl AllTermApp {
                 }
                 self.recent_profile_ids.retain(|id| id != profile_id);
                 self.reload_profiles();
+                self.trigger_auto_sync();
                 self.show_toast(format!("已删除连接：{name}"), cx);
             }
             Err(e) => {
@@ -492,7 +775,7 @@ impl AllTermApp {
         }
     }
 
-    fn active_ssh_monitor_target(&self, cx: &gpui::App) -> Option<(String, String, String)> {
+    pub fn active_ssh_monitor_target(&self, cx: &gpui::App) -> Option<(String, String, String)> {
         if let Some(pinned) = self.pinned_monitor_target.clone() {
             return Some(pinned);
         }
@@ -727,7 +1010,7 @@ impl AllTermApp {
                         effective_session,
                         is_pinned,
                         move |_, app_cx| {
-                            let _ = app_for_pin.update(app_cx, |app, acx| {
+                            app_for_pin.update(app_cx, |app, acx| {
                                 if app.pinned_files_session.is_some() {
                                     app.pinned_files_session = None;
                                 } else {
@@ -755,7 +1038,7 @@ impl AllTermApp {
                         target,
                         is_pinned,
                         move |_, app_cx| {
-                            let _ = app_for_pin.update(app_cx, |app, acx| {
+                            app_for_pin.update(app_cx, |app, acx| {
                                 if app.pinned_monitor_target.is_some() {
                                     app.pinned_monitor_target = None;
                                 } else {
@@ -765,7 +1048,7 @@ impl AllTermApp {
                             });
                         },
                         move |pid_opt, _, app_cx| {
-                            let _ = app_for_full.update(app_cx, |app, acx| {
+                            app_for_full.update(app_cx, |app, acx| {
                                 app.section = ActiveSection::Monitor;
                                 if let Some(pid) = pid_opt.clone() {
                                     app.monitor_view.update(acx, |mv, _| {
@@ -845,7 +1128,9 @@ impl AllTermApp {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == active_id) {
                     if tab.panes.len() < 3 {
                         tab.panes.push(pane);
-                        self.focused_pane = Some(sid);
+                        self.focused_pane = Some(sid.clone());
+                        self.pending_focus_pane = Some(sid);
+                        self.active_input = ActiveInputField::None;
                         self.section = ActiveSection::Workspace;
                         cx.notify();
                         return;
@@ -860,7 +1145,9 @@ impl AllTermApp {
             panes: vec![pane],
         });
         self.active_tab = Some(tab_id);
-        self.focused_pane = Some(sid);
+        self.focused_pane = Some(sid.clone());
+        self.pending_focus_pane = Some(sid);
+        self.active_input = ActiveInputField::None;
         self.section = ActiveSection::Workspace;
         self.palette_open = false;
         cx.notify();
@@ -1055,6 +1342,7 @@ impl AllTermApp {
                 self.conn_form = None;
                 self.active_input = ActiveInputField::None;
                 self.reload_profiles();
+                self.trigger_auto_sync();
                 self.show_toast(format!("已保存连接：{saved_name}"), cx);
                 if connect_after {
                     self.connect_profile(validated, false, cx);
@@ -1072,7 +1360,7 @@ impl AllTermApp {
     fn handle_global_key(
         &mut self,
         ev: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &ev.keystroke;
@@ -1108,6 +1396,7 @@ impl AllTermApp {
             self.auth_prompt = None;
             self.conn_form = None;
             self.settings_open = false;
+            self.update_dialog_open = false;
             self.tunnels_session = None;
             self.context_menu = None;
             self.active_input = ActiveInputField::None;
@@ -1151,7 +1440,7 @@ impl AllTermApp {
         }
 
         if self.active_input == ActiveInputField::None {
-            if ks.key == "enter" {
+            if ks.key == "enter" && self.focus_handle.is_focused(window) {
                 if let Some(sel_id) = self.selected_profile_id.clone() {
                     if let Some(prof) = self.profiles.iter().find(|p| p.id == sel_id).cloned() {
                         self.connect_profile(prof, false, cx);
@@ -1209,6 +1498,14 @@ impl AllTermApp {
             return;
         }
 
+        let is_secret = matches!(
+            self.active_input,
+            ActiveInputField::AuthPassword
+                | ActiveInputField::ConnPassword
+                | ActiveInputField::WebdavPass
+                | ActiveInputField::WebdavE2eePass
+        );
+
         let target: Option<&mut String> = match self.active_input {
             ActiveInputField::SidebarFilter => Some(&mut self.sidebar_query),
             ActiveInputField::PaletteQuery => Some(&mut self.palette_query),
@@ -1227,15 +1524,21 @@ impl AllTermApp {
             ActiveInputField::TunnelListenPort => Some(&mut self.tunnel_listen_port),
             ActiveInputField::TunnelTargetHost => Some(&mut self.tunnel_target_host),
             ActiveInputField::TunnelTargetPort => Some(&mut self.tunnel_target_port),
+            ActiveInputField::UpdaterMirror => Some(&mut self.updater_mirror_input),
             ActiveInputField::None => None,
         };
 
         if let Some(buf) = target {
-            if ks.key == "backspace" {
-                buf.pop();
-                cx.notify();
-            } else if let Some(ch) = &ks.key_char {
-                buf.push_str(ch);
+            if ks.modifiers.control && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("a") {
+                return;
+            }
+            if crate::clipboard::is_copy_keystroke(ks) {
+                if !is_secret && !buf.is_empty() && crate::clipboard::write_text(buf) {
+                    self.show_toast(tr("已复制内容", "Copied"), cx);
+                }
+                return;
+            }
+            if crate::clipboard::handle_single_line_key(buf, ks, is_secret) {
                 cx.notify();
             }
         }
@@ -1248,11 +1551,24 @@ impl Render for AllTermApp {
         let editor_open = self.files_view.read(cx).editor.is_some();
         let any_modal = self.palette_open
             || self.settings_open
+            || self.update_dialog_open
             || self.auth_prompt.is_some()
             || self.conn_form.is_some()
             || self.tunnels_session.is_some()
             || editor_open
             || self.section == ActiveSection::Monitor;
+        if !any_modal {
+            if let Some(target_sid) = self.pending_focus_pane.take() {
+                if let Some(pane) = self
+                    .tabs
+                    .iter()
+                    .flat_map(|t| t.panes.iter())
+                    .find(|p| p.session_id(cx) == target_sid)
+                {
+                    pane.focus_pane(window, cx);
+                }
+            }
+        }
         for tab in &self.tabs {
             let is_tab_active = self.active_tab.as_deref() == Some(&tab.id);
             if any_modal || !is_tab_active {
@@ -1343,191 +1659,8 @@ impl Render for AllTermApp {
                     }
                 }),
             )
-            // Custom Frameless Titlebar / Topbar (native WindowControlArea hit-testing)
-            .child({
-                let is_maximized = window.is_maximized();
-                let mut close_hover: gpui::Hsla = gpui::rgb(0xd14d52).into();
-                close_hover.a = 0.9;
-                div()
-                    .id("custom-titlebar")
-                    .h(px(40.0))
-                    .pl(px(12.0))
-                    .bg(theme::bg_surface())
-                    .border_b_1()
-                    .border_color(theme::border_subtle())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("titlebar-drag-left")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .h_full()
-                            .pr(px(16.0))
-                            .window_control_area(gpui::WindowControlArea::Drag)
-                            .child({
-                                static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-                                gpui::img(LOGO.get_or_init(|| Arc::new(gpui::Image::from_bytes(
-                                    gpui::ImageFormat::Png,
-                                    include_bytes!("../../../assets/logo-0.3.0.png").to_vec(),
-                                ))).clone()).w(px(22.0)).h(px(22.0))
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::text_primary())
-                                    .child("AllTerm"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme::bg_elevated())
-                                    .text_size(px(11.0))
-                                    .text_color(theme::text_muted())
-                                    .child(env!("CARGO_PKG_VERSION")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .id("titlebar-drag-mid-left")
-                                    .flex_1()
-                                    .h_full()
-                                    .window_control_area(gpui::WindowControlArea::Drag),
-                            )
-                            .child(
-                                div()
-                                    .id("topbar-palette")
-                                    .w(px(300.0))
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme::bg_base())
-                                    .hover(|s| s.bg(theme::bg_elevated()))
-                                    .active(|s| s.bg(theme::bg_active()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(ui_sm))
-                                    .text_color(theme::text_muted())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(icon(Icon::Search, 13.0, theme::text_muted()))
-                                            .child(tr("搜索连接与命令…", "Search connections & commands…")),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme::bg_elevated())
-                                            .text_size(px(11.0))
-                                            .text_color(theme::text_muted())
-                                            .child("Ctrl+K"),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.context_menu = None;
-                                            this.palette_open = true;
-                                            this.active_input = ActiveInputField::PaletteQuery;
-                                            window.focus(&this.focus_handle, cx);
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("titlebar-drag-mid-right")
-                                    .flex_1()
-                                    .h_full()
-                                    .window_control_area(gpui::WindowControlArea::Drag),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .child(
-                                div()
-                                    .id("titlebar-drag-right")
-                                    .flex()
-                                    .items_center()
-                                    .h_full()
-                                    .px(px(12.0))
-                                    .text_size(px(ui_sm))
-                                    .text_color(theme::text_muted())
-                                    .window_control_area(gpui::WindowControlArea::Drag)
-                                    .child(match self.section {
-                                        ActiveSection::Workspace => tr("连接工作台", "Workbench"),
-                                        ActiveSection::Monitor => tr("服务器监控", "Server Monitor"),
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("win-min")
-                                    .w(px(44.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                                    .window_control_area(gpui::WindowControlArea::Min)
-                                    .child("─"),
-                            )
-                            .child(
-                                div()
-                                    .id("win-max")
-                                    .w(px(44.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                                    .window_control_area(gpui::WindowControlArea::Max)
-                                    .child(if is_maximized { "❐" } else { "□" }),
-                            )
-                            .child(
-                                div()
-                                    .id("win-close")
-                                    .w(px(44.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .hover(move |s| {
-                                        s.bg(close_hover).text_color(gpui::rgb(0xffffff))
-                                    })
-                                    .window_control_area(gpui::WindowControlArea::Close)
-                                    .child("✕"),
-                            ),
-                    )
-            })
+            // Custom Frameless Titlebar (36px zzjun4ai-flat)
+            .child(render_titlebar(self, window, cx))
             .when_some(self.global_error.clone(), |el, err| {
                 el.child(
                     div()
@@ -1583,13 +1716,15 @@ impl Render for AllTermApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(rail_icon_btn(
-                                "workspace",
-                                Icon::Terminal,
-                                tr("终端", "Shell"),
-                                tr("终端工作台", "Terminal Workbench"),
-                                None,
-                                self.section == ActiveSection::Workspace,
-                                prefs.show_rail_labels,
+                                RailBtnProps {
+                                    id: "workspace",
+                                    kind: Icon::Terminal,
+                                    label: tr("终端", "Shell"),
+                                    tooltip_text: tr("终端工作台", "Terminal Workbench"),
+                                    shortcut: None,
+                                    active: self.section == ActiveSection::Workspace,
+                                    show_label: prefs.show_rail_labels,
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
                                     this.section = ActiveSection::Workspace;
@@ -1597,13 +1732,15 @@ impl Render for AllTermApp {
                                 }),
                             ))
                             .child(rail_icon_btn(
-                                "monitor",
-                                Icon::Activity,
-                                tr("监控", "Monitor"),
-                                tr("全屏服务器资源监控", "Full Server Monitor"),
-                                None,
-                                self.section == ActiveSection::Monitor,
-                                prefs.show_rail_labels,
+                                RailBtnProps {
+                                    id: "monitor",
+                                    kind: Icon::Activity,
+                                    label: tr("监控", "Monitor"),
+                                    tooltip_text: tr("全屏服务器资源监控", "Full Server Monitor"),
+                                    shortcut: None,
+                                    active: self.section == ActiveSection::Monitor,
+                                    show_label: prefs.show_rail_labels,
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
                                     this.section = ActiveSection::Monitor;
@@ -1611,29 +1748,33 @@ impl Render for AllTermApp {
                                 }),
                             ))
                             .child(rail_icon_btn(
-                                "files",
-                                Icon::Folder,
-                                tr("文件", "Files"),
-                                tr("右侧文件传输与管理", "Remote Files Panel"),
-                                None,
-                                self.aux_open && self.aux_tab == AuxTab::Files,
-                                prefs.show_rail_labels,
+                                RailBtnProps {
+                                    id: "files",
+                                    kind: Icon::Folder,
+                                    label: tr("文件", "Files"),
+                                    tooltip_text: tr("右侧文件传输与管理", "Remote Files Panel"),
+                                    shortcut: None,
+                                    active: self.aux_open && self.aux_tab == AuxTab::Files,
+                                    show_label: prefs.show_rail_labels,
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
                                     this.open_aux_panel(AuxTab::Files, cx);
                                 }),
                             ))
                             .child(rail_icon_btn(
-                                "quick-monitor",
-                                Icon::Server,
-                                tr("资源", "Stats"),
-                                tr(
-                                    "右侧实时资源摘要（GPU / 内存 / CPU）",
-                                    "Live Resource Panel (GPU / Mem / CPU)",
-                                ),
-                                None,
-                                self.aux_open && self.aux_tab == AuxTab::Monitor,
-                                prefs.show_rail_labels,
+                                RailBtnProps {
+                                    id: "quick-monitor",
+                                    kind: Icon::Server,
+                                    label: tr("资源", "Stats"),
+                                    tooltip_text: tr(
+                                        "右侧实时资源摘要（GPU / 内存 / CPU）",
+                                        "Live Resource Panel (GPU / Mem / CPU)",
+                                    ),
+                                    shortcut: None,
+                                    active: self.aux_open && self.aux_tab == AuxTab::Monitor,
+                                    show_label: prefs.show_rail_labels,
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
                                     this.open_aux_panel(AuxTab::Monitor, cx);
@@ -1647,13 +1788,15 @@ impl Render for AllTermApp {
                                     .bg(theme::border_subtle()),
                             )
                             .child(rail_icon_btn(
-                                "sidebar-toggle",
-                                Icon::PanelLeft,
-                                tr("侧栏", "Sidebar"),
-                                tr("折叠或展开连接侧栏", "Toggle Connection Sidebar"),
-                                Some("Ctrl+B"),
-                                !self.sidebar_collapsed,
-                                prefs.show_rail_labels,
+                                RailBtnProps {
+                                    id: "sidebar-toggle",
+                                    kind: Icon::PanelLeft,
+                                    label: tr("侧栏", "Sidebar"),
+                                    tooltip_text: tr("折叠或展开连接侧栏", "Toggle Connection Sidebar"),
+                                    shortcut: Some("Ctrl+B"),
+                                    active: !self.sidebar_collapsed,
+                                    show_label: prefs.show_rail_labels,
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
                                     let next = !this.sidebar_collapsed;
@@ -1662,13 +1805,15 @@ impl Render for AllTermApp {
                             ))
                             .child(div().flex_1())
                             .child(rail_icon_btn(
-                                "settings",
-                                Icon::Settings,
-                                tr("设置", "Settings"),
-                                tr("工作台与界面设置", "Workbench & UI Settings"),
-                                Some("Ctrl+,"),
-                                self.settings_open,
-                                prefs.show_rail_labels,
+                                RailBtnProps {
+                                    id: "settings",
+                                    kind: Icon::Settings,
+                                    label: tr("设置", "Settings"),
+                                    tooltip_text: tr("工作台与界面设置", "Workbench & UI Settings"),
+                                    shortcut: Some("Ctrl+,"),
+                                    active: self.settings_open,
+                                    show_label: prefs.show_rail_labels,
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
                                     this.settings_open = !this.settings_open;
@@ -1780,25 +1925,35 @@ impl Render for AllTermApp {
                                                 .min_w_0()
                                                 .flex_1()
                                                 .child(icon(Icon::Search, 13.0, theme::text_muted()))
-                                                .child(
+                                                .child({
+                                                    let search_focused = self.active_input
+                                                        == ActiveInputField::SidebarFilter;
                                                     div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(1.0))
+                                                        .min_w_0()
+                                                        .flex_1()
                                                         .text_size(px(ui_sm))
                                                         .truncate()
-                                                        .text_color(if self.sidebar_query.is_empty() {
-                                                            theme::text_muted()
-                                                        } else {
-                                                            theme::text_primary()
+                                                        .when(!self.sidebar_query.is_empty(), |el| {
+                                                            el.text_color(theme::text_primary())
+                                                                .child(self.sidebar_query.clone())
                                                         })
-                                                        .child(if self.sidebar_query.is_empty() {
-                                                            tr(
-                                                                "按名称、主机、用户或分组筛选…",
-                                                                "Filter by name, host, user, or group…",
+                                                        .when(search_focused, |el| {
+                                                            el.child(input_caret())
+                                                        })
+                                                        .when(self.sidebar_query.is_empty(), |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(theme::text_muted())
+                                                                    .child(tr(
+                                                                        "按名称、主机、用户或分组筛选…",
+                                                                        "Filter by name, host, user, or group…",
+                                                                    )),
                                                             )
-                                                            .to_string()
-                                                        } else {
-                                                            self.sidebar_query.clone()
-                                                        }),
-                                                ),
+                                                        })
+                                                }),
                                         )
                                         .when(!self.sidebar_query.is_empty(), |el| {
                                             el.child(
@@ -2224,7 +2379,7 @@ impl Render for AllTermApp {
                                                         &active_ssh_clone,
                                                         move |prof, _w, m_cx| {
                                                             let prof_c = prof.clone();
-                                                            let _ = app_for_open.update(m_cx, |app, app_cx| {
+                                                            app_for_open.update(m_cx, |app, app_cx| {
                                                                 app.connect_profile(prof_c, false, app_cx);
                                                             });
                                                         },
@@ -2314,8 +2469,10 @@ impl Render for AllTermApp {
                                                                         MouseButton::Left,
                                                                         cx.listener(move |this, _, _, cx| {
                                                                             this.active_tab = Some(tid.clone());
+                                                                            this.active_input = ActiveInputField::None;
                                                                             if let Some(sid) = first_sid.clone() {
-                                                                                this.focused_pane = Some(sid);
+                                                                                this.focused_pane = Some(sid.clone());
+                                                                                this.pending_focus_pane = Some(sid);
                                                                             }
                                                                             cx.notify();
                                                                         }),
@@ -2677,6 +2834,7 @@ impl Render for AllTermApp {
                                                                 .on_mouse_down(
                                                                     MouseButton::Left,
                                                                     cx.listener(move |this, _, window, cx| {
+                                                                        this.active_input = ActiveInputField::None;
                                                                         this.focused_pane = Some(sid_focus.clone());
                                                                         pane_for_focus.focus_pane(window, cx);
                                                                         cx.notify();
@@ -3003,124 +3161,13 @@ impl Render for AllTermApp {
                             }),
                     ),
             )
-            // Context-Only Statusbar
-            .child(
-                div()
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .bg(theme::bg_surface())
-                    .border_t_1()
-                    .border_color(theme::border_subtle())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(ui_sm))
-                    .text_color(theme::text_muted())
-                    .child(match &focused_status_info {
-                        Some((name, proto, status, _, is_remote)) => {
-                            let proto_str = if *is_remote {
-                                format!("{proto:?}").to_uppercase()
-                            } else {
-                                "LOCAL".into()
-                            };
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
-                                        .rounded(px(99.0))
-                                        .bg(status.color()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(theme::text_primary())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .child(name.clone()),
-                                )
-                                .child(format!("{proto_str} · {}", status.label()))
-                        }
-                        None => div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(if is_en() {
-                                format!(
-                                    "Ready · {} saved · {} active SSH",
-                                    self.profiles.len(),
-                                    active_ssh.len()
-                                )
-                            } else {
-                                format!(
-                                    "就绪 · {} 个已保存连接 · {} 个活跃 SSH",
-                                    self.profiles.len(),
-                                    active_ssh.len()
-                                )
-                            }),
-                    })
-                    .child({
-                        let gpu_pill = self
-                            .active_ssh_monitor_target(cx)
-                            .and_then(|(pid, _, _)| self.bridge.core.monitor.latest(&pid))
-                            .and_then(|s| {
-                                let (tot, idle, util, used, _free, vram) = s.gpu_summary();
-                                if tot == 0 {
-                                    None
-                                } else {
-                                    let vpct = if vram > 0.0 {
-                                        (100.0 * used / vram).min(100.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    Some((
-                                        idle > 0,
-                                        format!("GPU 空闲 {idle}/{tot} · 显存 {vpct:.0}% · 算力 {util:.0}%"),
-                                    ))
-                                }
-                            });
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .when_some(gpu_pill, |el, (has_idle, text)| {
-                                el.child(
-                                    div()
-                                        .id("sb-gpu-pill")
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme::bg_elevated())
-                                        .hover(|s| s.bg(theme::bg_hover()))
-                                        .cursor_pointer()
-                                        .text_color(if has_idle {
-                                            theme::status_ok()
-                                        } else {
-                                            theme::status_warn()
-                                        })
-                                        .tooltip(tip("点击切换右侧实时 GPU 资源面板"))
-                                        .child(text)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_aux_panel(AuxTab::Monitor, cx);
-                                            }),
-                                        ),
-                                )
-                            })
-                            .when_some(
-                                focused_status_info.as_ref().and_then(|(_, _, _, sz, _)| *sz),
-                                |el, (cols, rows)| el.child(format!("{cols} × {rows}")),
-                            )
-                            .child("UTF-8")
-                            .child(if theme::is_compact() {
-                                tr("紧凑", "Compact")
-                            } else {
-                                tr("标准", "Standard")
-                            })
-                    }),
-            )
+            // Standardized 24px Statusbar (WebDAV SyncBadge + Update + Session + GPU + RAM + Version)
+            .child(render_status_bar(
+                self,
+                focused_status_info.as_ref(),
+                active_ssh.len(),
+                cx,
+            ))
             // Command Palette Modal
             .when(self.palette_open, |el| {
                 let pq = self.palette_query.to_lowercase();
@@ -3154,11 +3201,24 @@ impl Render for AllTermApp {
                                 .bg(theme::bg_base())
                                 .border_1()
                                 .border_color(theme::accent_mint())
+                                .flex()
+                                .items_center()
+                                .gap(px(1.0))
                                 .text_xs()
-                                .child(if self.palette_query.is_empty() {
-                                    "输入连接名称或主机…".to_string()
-                                } else {
-                                    self.palette_query.clone()
+                                .when(!self.palette_query.is_empty(), |el| {
+                                    el.text_color(theme::text_primary())
+                                        .child(self.palette_query.clone())
+                                })
+                                .when(
+                                    self.active_input == ActiveInputField::PaletteQuery,
+                                    |el| el.child(input_caret()),
+                                )
+                                .when(self.palette_query.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(theme::text_muted())
+                                            .child("输入连接名称或主机…"),
+                                    )
                                 }),
                         )
                         .children(matches.into_iter().map(|p| {
@@ -3828,9 +3888,10 @@ impl Render for AllTermApp {
                                 .rounded(px(7.0))
                                 .bg(theme::bg_base())
                                 .children([
-                                    (SettingsTab::Appearance, tr("界面与交互", "Appearance & UI")),
-                                    (SettingsTab::Terminal, tr("终端与安全", "Terminal & Security")),
-                                    (SettingsTab::Sync, tr("WebDAV 同步", "WebDAV Sync")),
+                                    (SettingsTab::Appearance, tr("界面与交互", "Appearance")),
+                                    (SettingsTab::Terminal, tr("终端与安全", "Terminal")),
+                                    (SettingsTab::Sync, tr("WebDAV 同步", "WebDAV")),
+                                    (SettingsTab::Updates, tr("更新与目录", "Updates")),
                                 ]
                                 .into_iter()
                                 .map(|(tab, lbl)| {
@@ -3906,12 +3967,14 @@ impl Render for AllTermApp {
                                                 }),
                                             )),
                                     ))
-                                    // Theme palette
+                                    // Theme palette (supports zzjun4ai Flat Dark & Light + JSON themes)
                                     .child(setting_row(
-                                        tr("深色主题", "Dark Theme"),
-                                        div().flex().gap(px(6.0)).children(
+                                        tr("界面主题", "UI Theme"),
+                                        div().flex().flex_wrap().gap(px(4.0)).children(
                                             [
-                                                ("dark", tr("默认深色", "Default Dark")),
+                                                ("dark", tr("默认深色", "Dark")),
+                                                ("flat-dark", tr("扁平深色", "Flat Dark")),
+                                                ("light", tr("扁平浅色", "Light")),
                                                 ("midnight", tr("午夜黑", "Midnight")),
                                                 ("slate", tr("石板灰", "Slate")),
                                             ]
@@ -4384,6 +4447,53 @@ impl Render for AllTermApp {
                                             cx.notify();
                                         }),
                                     ))
+                                    .child(setting_row(
+                                        tr("变更后自动上传（防抖 3s）", "Auto-Upload on Change"),
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(setting_pill(
+                                                "dav-auto-on",
+                                                tr("开启", "On"),
+                                                self.webdav_auto_upload,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.webdav_auto_upload = true;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(setting_pill(
+                                                "dav-auto-off",
+                                                tr("关闭", "Off"),
+                                                !self.webdav_auto_upload,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.webdav_auto_upload = false;
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ))
+                                    .child(setting_row(
+                                        tr("冲突解决策略", "Conflict Policy"),
+                                        div().flex().gap(px(4.0)).children(
+                                            [
+                                                ("keep_both", tr("保留双方", "Keep Both")),
+                                                ("local_wins", tr("本地优先", "Local Wins")),
+                                                ("remote_wins", tr("远端优先", "Remote Wins")),
+                                            ]
+                                            .into_iter()
+                                            .map(|(k, lbl)| {
+                                                let k_s = k.to_string();
+                                                setting_pill(
+                                                    &format!("dav-pol-{k}"),
+                                                    lbl,
+                                                    self.webdav_conflict_policy == k,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.webdav_conflict_policy = k_s.clone();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            }),
+                                        ),
+                                    ))
                                     .child(
                                         div()
                                             .flex()
@@ -4393,7 +4503,7 @@ impl Render for AllTermApp {
                                                     .id("dav-save-btn")
                                                     .px(px(12.0))
                                                     .py(px(6.0))
-                                                    .rounded(px(5.0))
+                                                    .rounded(px(6.0))
                                                     .bg(theme::bg_base())
                                                     .hover(|s| s.bg(theme::bg_hover()))
                                                     .border_1()
@@ -4407,6 +4517,8 @@ impl Render for AllTermApp {
                                                                 "url": this.webdav_url,
                                                                 "username": this.webdav_user,
                                                                 "password": this.webdav_pass,
+                                                                "autoUpload": this.webdav_auto_upload,
+                                                                "conflictPolicy": this.webdav_conflict_policy,
                                                             });
                                                             match this.bridge.core.dav.save(&this.bridge.core.store, val) {
                                                                 Ok(_) => {
@@ -4503,8 +4615,154 @@ impl Render for AllTermApp {
                                         el.child(div().text_color(theme::accent_mint()).child(msg))
                                     }),
                             )
+                        })
+                        // Tab 4: GitHub Selective Updates & Standardized Storage Paths
+                        .when(active_tab == SettingsTab::Updates, |el| {
+                            let paths = &self.bridge.core.paths;
+                            let root_str = paths.root_dir.display().to_string();
+                            let logs_str = paths.logs_dir.display().to_string();
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(setting_row(
+                                        tr("更新频道", "Update Channel"),
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(setting_pill(
+                                                "upd-ch-stable",
+                                                "Stable",
+                                                self.updater_cfg.channel == UpdateChannel::Stable,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.updater_cfg.channel = UpdateChannel::Stable;
+                                                    let _ = this.updater_cfg.save(&this.bridge.core.paths.updater_file());
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(setting_pill(
+                                                "upd-ch-beta",
+                                                "Beta",
+                                                self.updater_cfg.channel == UpdateChannel::Beta,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.updater_cfg.channel = UpdateChannel::Beta;
+                                                    let _ = this.updater_cfg.save(&this.bridge.core.paths.updater_file());
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ))
+                                    .child(setting_row(
+                                        tr("启动时自动检查更新", "Auto-check on Startup"),
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(setting_pill(
+                                                "upd-auto-on",
+                                                tr("开启", "On"),
+                                                self.updater_cfg.auto_check,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.updater_cfg.auto_check = true;
+                                                    let _ = this.updater_cfg.save(&this.bridge.core.paths.updater_file());
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(setting_pill(
+                                                "upd-auto-off",
+                                                tr("关闭", "Off"),
+                                                !self.updater_cfg.auto_check,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.updater_cfg.auto_check = false;
+                                                    let _ = this.updater_cfg.save(&this.bridge.core.paths.updater_file());
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ))
+                                    .child(form_field(
+                                        tr("GitHub 下载镜像前缀（可选，失败自动回退直连）", "Download Mirror Prefix (Optional)"),
+                                        &self.updater_mirror_input,
+                                        self.active_input == ActiveInputField::UpdaterMirror,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.active_input = ActiveInputField::UpdaterMirror;
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id("upd-save-mirror")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(theme::bg_base())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .hover(|s| s.bg(theme::bg_hover()))
+                                                    .cursor_pointer()
+                                                    .child(tr("保存镜像设置", "Save Mirror"))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let trimmed = this.updater_mirror_input.trim().to_string();
+                                                            this.updater_cfg.mirror_prefix = (!trimmed.is_empty()).then_some(trimmed);
+                                                            let _ = this.updater_cfg.save(&this.bridge.core.paths.updater_file());
+                                                            this.update_status = Some(tr("更新设置已保存", "Updater settings saved").into());
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("upd-check-now")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(theme::accent_mint())
+                                                    .hover(|s| s.opacity(0.92))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::bg_base())
+                                                    .cursor_pointer()
+                                                    .child(if self.update_checking {
+                                                        tr("检查中...", "Checking...")
+                                                    } else {
+                                                        tr("立即检查更新", "Check for Updates")
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.check_for_updates(true, cx);
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(self.update_status.clone(), |el, msg| {
+                                        el.child(div().text_color(theme::accent_mint()).child(msg))
+                                    })
+                                    .child(
+                                        div()
+                                            .pt(px(8.0))
+                                            .border_t_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted())
+                                            .child(format!("App ID: {} (v{CURRENT_VERSION})", paths.app_id))
+                                            .child(format!("{} {root_str}", tr("数据目录:", "Data Dir:")))
+                                            .child(format!("{} {logs_str}", tr("日志目录:", "Logs Dir:"))),
+                                    ),
+                            )
                         }),
                 ))
+            })
+            .when(self.update_dialog_open, |el| {
+                el.child(render_update_dialog(self, cx))
             })
             .when_some(self.tunnels_session.clone(), |el, sid| {
                 el.child(modal_backdrop(
@@ -4672,7 +4930,7 @@ impl Render for AllTermApp {
                                                 });
                                                 let s_ui = sid_rm.clone();
                                                 cx.spawn(async move |this, cx| {
-                                                    if let Ok(_) = rx.await {
+                                                    if rx.await.is_ok() {
                                                         let _ = this.update(cx, |app, cx| {
                                                             app.open_tunnels(s_ui, cx);
                                                         });
@@ -4823,262 +5081,4 @@ impl Render for AllTermApp {
                 }
             })
     }
-}
-
-fn rail_icon_btn(
-    id: &str,
-    kind: Icon,
-    label: &str,
-    tooltip_text: &'static str,
-    shortcut: Option<&'static str>,
-    active: bool,
-    show_label: bool,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let fg = if active {
-        theme::accent_mint()
-    } else {
-        theme::text_muted()
-    };
-    let el = div()
-        .id(SharedString::from(format!("rail-{id}")))
-        .relative()
-        .w(px(if show_label { 46.0 } else { 36.0 }))
-        .h(px(if show_label { 44.0 } else { 36.0 }))
-        .rounded(px(8.0))
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(2.0))
-        .bg(if active {
-            theme::accent_subtle()
-        } else {
-            theme::bg_surface()
-        })
-        .hover(|s| s.bg(theme::bg_hover()))
-        .active(|s| s.bg(theme::bg_active()))
-        .when(active, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(-6.0))
-                    .top(px(7.0))
-                    .bottom(px(7.0))
-                    .w(px(3.0))
-                    .rounded(px(99.0))
-                    .bg(theme::accent_mint()),
-            )
-        })
-        .child(icon(kind, 18.0, fg))
-        .when(show_label, |el| {
-            el.child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(fg)
-                    .child(label.to_string()),
-            )
-        })
-        .on_mouse_down(MouseButton::Left, on_click);
-    match shortcut {
-        Some(sc) => el.tooltip(tip_key(tooltip_text, sc)),
-        None => el.tooltip(tip(tooltip_text)),
-    }
-}
-
-fn ctx_menu_item(
-    id: &str,
-    kind: Icon,
-    label: &str,
-    color: gpui::Hsla,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(SharedString::from(id.to_string()))
-        .h(px(30.0))
-        .px(px(8.0))
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .hover(|s| s.bg(theme::bg_hover()))
-        .active(|s| s.bg(theme::bg_active()))
-        .text_color(color)
-        .child(icon(kind, 13.0, color))
-        .child(label.to_string())
-        .on_mouse_down(MouseButton::Left, on_click)
-}
-
-fn setting_row(label: &str, control: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .min_h(px(30.0))
-        .child(
-            div()
-                .text_color(theme::text_secondary())
-                .child(label.to_string()),
-        )
-        .child(control)
-}
-
-fn setting_pill(
-    id: &str,
-    label: &str,
-    active: bool,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(SharedString::from(id.to_string()))
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .bg(if active {
-            theme::accent_mint()
-        } else {
-            theme::bg_base()
-        })
-        .hover(|s| {
-            if active {
-                s.opacity(0.92)
-            } else {
-                s.bg(theme::bg_hover())
-            }
-        })
-        .active(|s| s.bg(theme::bg_active()))
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::NORMAL
-        })
-        .text_color(if active {
-            theme::bg_base()
-        } else {
-            theme::text_primary()
-        })
-        .child(label.to_string())
-        .on_mouse_down(MouseButton::Left, on_click)
-}
-
-fn form_field(
-    label: &str,
-    value: &str,
-    focused: bool,
-    on_focus: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    form_field_err(label, value, focused, None, on_focus)
-}
-
-fn form_field_err(
-    label: &str,
-    value: &str,
-    focused: bool,
-    error: Option<&str>,
-    on_focus: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let has_err = error.is_some();
-    div()
-        .id(SharedString::from(format!("field-{label}")))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .cursor_text()
-        .on_mouse_down(MouseButton::Left, on_focus)
-        .child(
-            div()
-                .text_size(px(theme::ui_font_sm_px()))
-                .text_color(theme::text_secondary())
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .min_h(px(30.0))
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(5.0))
-                .bg(theme::bg_base())
-                .border_1()
-                .border_color(if has_err {
-                    theme::status_crit()
-                } else if focused {
-                    theme::accent_mint()
-                } else {
-                    theme::border_subtle()
-                })
-                .flex()
-                .items_center()
-                .text_size(px(theme::ui_font_px()))
-                .text_color(theme::text_primary())
-                .child(if value.is_empty() {
-                    " ".to_string()
-                } else {
-                    value.to_string()
-                }),
-        )
-        .when_some(error.map(|s| s.to_string()), |el, err| {
-            el.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme::status_crit())
-                    .child(err),
-            )
-        })
-}
-
-fn modal_backdrop(
-    title: &str,
-    on_close: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-    body: impl IntoElement,
-) -> impl IntoElement {
-    let mut overlay: gpui::Hsla = gpui::rgb(0x000000).into();
-    overlay.a = 0.62;
-    div()
-        .absolute()
-        .inset_0()
-        .bg(overlay)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(520.0))
-                .p(px(18.0))
-                .rounded(px(12.0))
-                .bg(theme::bg_elevated())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(theme::ui_font_title_px()))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
-                                .child(title.to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("modal-close")
-                                .p(px(4.0))
-                                .rounded(px(5.0))
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .active(|s| s.bg(theme::bg_active()))
-                                .cursor_pointer()
-                                .child(icon(Icon::Close, 14.0, theme::text_muted()))
-                                .on_mouse_down(MouseButton::Left, on_close),
-                        ),
-                )
-                .child(body),
-        )
 }

@@ -176,11 +176,7 @@ impl VncPaneView {
                     self.auth_needed = false;
                     cx.notify();
                 }
-            } else if ks.key == "backspace" {
-                self.password_buf.pop();
-                cx.notify();
-            } else if let Some(ch) = &ks.key_char {
-                self.password_buf.push_str(ch);
+            } else if crate::clipboard::handle_single_line_key(&mut self.password_buf, ks, true) {
                 cx.notify();
             }
             return;
@@ -599,11 +595,7 @@ async fn run_rfb_loop(
         }
     });
 
-    loop {
-        let msg_type = match reader.read_u8().await {
-            Ok(t) => t,
-            Err(_) => break,
-        };
+    while let Ok(msg_type) = reader.read_u8().await {
         match msg_type {
             0 => {
                 // FramebufferUpdate
@@ -808,11 +800,11 @@ fn des_block(block: &[u8; 8], key: &[u8; 8]) -> [u8; 8] {
     for sk in subkeys {
         let er = perm(r as u64, &E, 32) ^ sk;
         let mut s_out = 0_u32;
-        for i in 0..8 {
+        for (i, sbox) in S.iter().enumerate() {
             let chunk = ((er >> (42 - i * 6)) & 0x3f) as usize;
             let row = ((chunk & 0x20) >> 4) | (chunk & 1);
             let col = (chunk >> 1) & 0x0f;
-            s_out = (s_out << 4) | (S[i][row * 16 + col] as u32);
+            s_out = (s_out << 4) | (sbox[row * 16 + col] as u32);
         }
         let f = perm(s_out as u64, &P, 32) as u32;
         let next_r = l ^ f;

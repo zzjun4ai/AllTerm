@@ -385,10 +385,25 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        // Let workbench-level global shortcuts bubble up to AllTermApp
+        if ks.modifiers.control && !ks.modifiers.alt {
+            if !ks.modifiers.shift
+                && (ks.key.eq_ignore_ascii_case("k")
+                    || ks.key.eq_ignore_ascii_case("b")
+                    || ks.key == ",")
+            {
+                return;
+            }
+            if ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
+                return;
+            }
+        }
+
         if ks.modifiers.control && ks.modifiers.shift {
             match ks.key.as_str() {
                 "f" | "F" => {
                     self.search_open = !self.search_open;
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -398,6 +413,7 @@ impl TerminalPaneView {
                             self.write_input(&text);
                         }
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "c" | "C" => {
@@ -408,6 +424,7 @@ impl TerminalPaneView {
                             }
                         }
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 _ => {}
@@ -415,22 +432,13 @@ impl TerminalPaneView {
         }
 
         if self.search_open {
-            match ks.key.as_str() {
-                "escape" => {
-                    self.search_open = false;
-                    cx.notify();
-                }
-                "backspace" => {
-                    self.search_query.pop();
-                    cx.notify();
-                }
-                _ => {
-                    if let Some(ch) = &ks.key_char {
-                        self.search_query.push_str(ch);
-                        cx.notify();
-                    }
-                }
+            if ks.key == "escape" {
+                self.search_open = false;
+                cx.notify();
+            } else if crate::clipboard::handle_single_line_key(&mut self.search_query, ks, false) {
+                cx.notify();
             }
+            cx.stop_propagation();
             return;
         }
 
@@ -451,6 +459,7 @@ impl TerminalPaneView {
                 "backspace" => Some("\x7f".into()),
                 "tab" => Some("\t".into()),
                 "escape" => Some("\x1b".into()),
+                "space" => Some(" ".into()),
                 "up" => Some("\x1b[A".into()),
                 "down" => Some("\x1b[B".into()),
                 "right" => Some("\x1b[C".into()),
@@ -467,6 +476,7 @@ impl TerminalPaneView {
 
         if let Some(data) = seq {
             self.write_input(&data);
+            cx.stop_propagation();
         }
     }
 }
@@ -618,16 +628,21 @@ impl Render for TerminalPaneView {
                         .border_color(theme::border_subtle())
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
                                 .text_xs()
                                 .text_color(theme::text_primary())
-                                .child(format!(
-                                    "搜索终端输出: {}_",
-                                    if search_query.is_empty() {
-                                        "(输入关键字)"
-                                    } else {
-                                        &search_query
-                                    }
-                                )),
+                                .child("搜索终端输出: ")
+                                .when(!search_query.is_empty(), |el| el.child(search_query.clone()))
+                                .child(crate::ui::widgets::input_caret())
+                                .when(search_query.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(theme::text_muted())
+                                            .child("(输入关键字)"),
+                                    )
+                                }),
                         )
                         .child(
                             div()

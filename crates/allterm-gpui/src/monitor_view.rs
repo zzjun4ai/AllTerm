@@ -1346,6 +1346,7 @@ fn summary_card(title: &str, value: String, sub: String) -> impl IntoElement {
         .child(div().text_xs().text_color(theme::text_muted()).child(sub))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trend_chart_card(
     title: &str,
     label_a: &str,

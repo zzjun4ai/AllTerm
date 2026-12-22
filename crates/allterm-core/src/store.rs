@@ -181,12 +181,34 @@ pub fn connection_chain(profile: &Profile, profiles: &[Profile]) -> Result<Vec<P
     chain.reverse();
     Ok(chain)
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct DavSettings {
     pub url: String,
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    pub auto_upload: bool,
+    pub debounce_secs: u64,
+    pub interval_mins: u64,
+    pub sync_on_startup: bool,
+    pub sync_on_exit: bool,
+    pub conflict_policy: String,
+}
+impl Default for DavSettings {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            username: String::new(),
+            password: None,
+            auto_upload: false,
+            debounce_secs: 3,
+            interval_mins: 15,
+            sync_on_startup: false,
+            sync_on_exit: true,
+            conflict_policy: "keep_both".into(),
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -239,7 +261,7 @@ impl Preferences {
         {
             return Err("终端设置无效".into());
         }
-        if !["dark", "midnight", "slate"].contains(&self.ui_theme.as_str()) {
+        if !["dark", "midnight", "slate", "flat-dark", "light"].contains(&self.ui_theme.as_str()) {
             return Err("界面主题设置无效".into());
         }
         if !["mint", "blue", "amber", "violet"].contains(&self.accent_color.as_str()) {

@@ -8,10 +8,16 @@ exclude = ["tests/rdp-server"]
 resolver = "2"
 
 [profile.release]
+opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
+strip = "symbols"
 panic = "abort"
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
 
 [patch.crates-io]
 gpui-fast-windows = { path = "vendor/gpui-fast-windows" }

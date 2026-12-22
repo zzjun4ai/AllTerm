@@ -394,15 +394,12 @@ impl RdpPaneView {
             self.connect(window, cx);
             return;
         }
+        let is_secret = self.active_field == RdpField::Password;
         let buf = match self.active_field {
             RdpField::Username => &mut self.username,
             RdpField::Password => &mut self.password,
         };
-        if ks.key == "backspace" {
-            buf.pop();
-            cx.notify();
-        } else if let Some(ch) = &ks.key_char {
-            buf.push_str(ch);
+        if crate::clipboard::handle_single_line_key(buf, ks, is_secret) {
             cx.notify();
         }
     }

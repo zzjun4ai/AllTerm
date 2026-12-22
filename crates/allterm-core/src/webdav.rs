@@ -8,10 +8,99 @@ use ring::{
 };
 use serde_json::{json, Value};
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tokio::time::{sleep_until, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncTrigger {
+    LocalChanged,
+    ManualSync,
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SyncStatus {
+    #[default]
+    Idle,
+    Syncing,
+    Synced {
+        timestamp_secs: u64,
+        count: usize,
+    },
+    Pending(u32),
+    Error(String),
+}
+
+/// Trailing-edge debounced auto-upload loop per `06-webdav-auto-sync.md`.
+/// Multiple rapid local changes within `debounce_secs` coalesce into a single upload.
+pub async fn run_auto_upload_loop<F, Fut>(
+    mut rx: mpsc::Receiver<SyncTrigger>,
+    debounce_secs: u64,
+    interval_mins: u64,
+    mut run_sync: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let debounce = Duration::from_secs(debounce_secs.max(1));
+    let mut pending_deadline: Option<Instant> = None;
+    let mut interval = (interval_mins > 0).then(|| {
+        let mut iv = tokio::time::interval(Duration::from_secs(interval_mins * 60));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        iv
+    });
+    // Consume the immediate first tick of tokio::time::interval
+    if let Some(iv) = interval.as_mut() {
+        iv.tick().await;
+    }
+
+    loop {
+        tokio::select! {
+            trigger = rx.recv() => {
+                match trigger {
+                    Some(SyncTrigger::LocalChanged) => {
+                        pending_deadline = Some(Instant::now() + debounce);
+                    }
+                    Some(SyncTrigger::ManualSync) => {
+                        pending_deadline = None;
+                        run_sync().await;
+                    }
+                    Some(SyncTrigger::Shutdown) | None => {
+                        if pending_deadline.is_some() {
+                            run_sync().await;
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = async {
+                if let Some(deadline) = pending_deadline {
+                    sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                pending_deadline = None;
+                run_sync().await;
+            }
+            _ = async {
+                if let Some(ticker) = interval.as_mut() {
+                    ticker.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                run_sync().await;
+            }
+        }
+    }
+}
 const LIMIT: usize = 2 * 1024 * 1024;
 const PBKDF2_ITERS: u32 = 100_000;
 
@@ -89,13 +178,22 @@ pub fn e2ee_decrypt(data: &[u8], passphrase: &str) -> Result<Vec<u8>> {
 pub struct Dav {
     pub busy: AtomicBool,
     client: reqwest::Client,
+    status: Mutex<SyncStatus>,
+    last_etag: Mutex<Option<String>>,
     #[cfg(test)]
     approved: bool,
+}
+impl Default for Dav {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 impl Dav {
     pub fn new() -> Self {
         Self {
             busy: AtomicBool::new(false),
+            status: Mutex::new(SyncStatus::Idle),
+            last_etag: Mutex::new(None),
             #[cfg(test)]
             approved: false,
             client: reqwest::Client::builder()
@@ -103,6 +201,29 @@ impl Dav {
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .unwrap(),
+        }
+    }
+
+    pub fn status(&self) -> SyncStatus {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(SyncStatus::Idle)
+    }
+
+    pub fn set_status(&self, next: SyncStatus) {
+        if let Ok(mut g) = self.status.lock() {
+            *g = next;
+        }
+    }
+
+    pub fn mark_pending(&self) {
+        if let Ok(mut g) = self.status.lock() {
+            let n = match &*g {
+                SyncStatus::Pending(c) => c.saturating_add(1),
+                _ => 1,
+            };
+            *g = SyncStatus::Pending(n);
         }
     }
     async fn confirm(&self, _title: &str, _text: &str) -> bool {
@@ -119,9 +240,29 @@ impl Dav {
         let config = store.read();
         match config.webdav {
             Some(c) => {
-                json!({"url":c.url,"username":c.username,"hasPassword":c.password.as_deref().is_some_and(is_native_secret)})
+                json!({
+                    "url": c.url,
+                    "username": c.username,
+                    "hasPassword": c.password.as_deref().is_some_and(is_native_secret),
+                    "autoUpload": c.auto_upload,
+                    "debounceSecs": c.debounce_secs,
+                    "intervalMins": c.interval_mins,
+                    "syncOnStartup": c.sync_on_startup,
+                    "syncOnExit": c.sync_on_exit,
+                    "conflictPolicy": c.conflict_policy,
+                })
             }
-            None => json!({"url":"","username":"","hasPassword":false}),
+            None => json!({
+                "url": "",
+                "username": "",
+                "hasPassword": false,
+                "autoUpload": false,
+                "debounceSecs": 3,
+                "intervalMins": 15,
+                "syncOnStartup": false,
+                "syncOnExit": true,
+                "conflictPolicy": "keep_both",
+            }),
         }
     }
     pub fn save(&self, store: &Store, value: Value) -> Result<Value> {
@@ -280,12 +421,25 @@ impl Dav {
                     req = req.header("If-Match", etag);
                 }
                 self.send(req, &[200, 201, 204]).await?;
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.set_status(SyncStatus::Synced {
+                    timestamp_secs: ts,
+                    count,
+                });
                 Ok(json!({"message":format!("已上传 {count} 个连接配置")}))
             }
             "download" => {
                 let r = self
                     .send(self.request(&c, reqwest::Method::GET, true)?, &[200])
                     .await?;
+                let etag = r
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
                 let mut bytes = Vec::new();
                 let mut stream = r.bytes_stream();
                 while let Some(chunk) = stream.next().await {
@@ -302,10 +456,129 @@ impl Dav {
                 let count = profiles.len();
                 if !self.confirm("恢复 WebDAV 配置",&format!("用远端 {count} 个连接替换本机连接？\n原配置备份到 connections.before-webdav.json。保存的 SSH 密码将清除；主机信任记录保留，现有会话不关闭。")).await{return Ok(json!({"message":"已取消恢复"}))}
                 store.restore(profiles)?;
+                if let Ok(mut g) = self.last_etag.lock() {
+                    *g = etag;
+                }
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.set_status(SyncStatus::Synced {
+                    timestamp_secs: ts,
+                    count,
+                });
                 Ok(json!({"message":format!("已恢复 {count} 个连接，原配置已在本机备份")}))
             }
             _ => Err("无效的同步操作".into()),
         }
+    }
+
+    /// Background non-interactive auto-upload used by the debounced sync scheduler.
+    /// Respects `conflict_policy` (`keep_both` backs up local snapshot to `sync/conflicts/`).
+    pub async fn auto_upload(
+        &self,
+        store: Arc<Store>,
+        conflicts_dir: Option<&Path>,
+        e2ee_passphrase: Option<&str>,
+    ) -> Result<Value> {
+        let Some(c) = store.read().webdav else {
+            return Ok(json!({"message": "未配置 WebDAV"}));
+        };
+        if !c.auto_upload || c.url.is_empty() {
+            return Ok(json!({"message": "自动上传未启用"}));
+        }
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Ok(json!({"message": "同步进行中，已跳过"}));
+        }
+        struct Busy<'a>(&'a AtomicBool);
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _busy = Busy(&self.busy);
+        self.set_status(SyncStatus::Syncing);
+
+        let res: Result<Value> = async {
+            self.send(
+                self.request(&c, reqwest::Method::from_bytes(b"MKCOL").unwrap(), false)?,
+                &[201, 405],
+            )
+            .await?;
+
+            let head = self
+                .send(
+                    self.request(&c, reqwest::Method::HEAD, true)?,
+                    &[200, 204, 404],
+                )
+                .await?;
+            let exists = head.status().as_u16() != 404;
+            let remote_etag = head
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+
+            let profiles = store.read().profiles;
+            let count = profiles.len();
+            let mut body =
+                serde_json::to_vec_pretty(&Snapshot::new(profiles)).map_err(|e| e.to_string())?;
+            if let Some(pass) = e2ee_passphrase.filter(|p| !p.is_empty()) {
+                body = e2ee_encrypt(&body, pass)?;
+            }
+            if body.len() > LIMIT {
+                return Err("配置超过 2 MB 限制".into());
+            }
+
+            let known_etag = self.last_etag.lock().ok().and_then(|g| g.clone());
+            let conflict_detected = exists
+                && known_etag.is_some()
+                && remote_etag.is_some()
+                && known_etag != remote_etag;
+            if conflict_detected && c.conflict_policy == "keep_both" {
+                if let Some(dir) = conflicts_dir {
+                    let _ = crate::paths::write_conflict_backup(dir, "allterm-config", "json", &body);
+                }
+                return Err("检测到远端配置冲突，本地副本已保存到 sync/conflicts/".into());
+            }
+
+            let mut req = self
+                .request(&c, reqwest::Method::PUT, true)?
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body(body);
+            if !exists {
+                req = req.header("If-None-Match", "*");
+            } else if c.conflict_policy != "local_wins" {
+                if let Some(ref etag) = remote_etag {
+                    req = req.header("If-Match", etag.as_str());
+                }
+            }
+            let put_resp = self.send(req, &[200, 201, 204]).await?;
+            let new_etag = put_resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+                .or(remote_etag);
+            if let Ok(mut g) = self.last_etag.lock() {
+                *g = new_etag;
+            }
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            self.set_status(SyncStatus::Synced {
+                timestamp_secs: ts,
+                count,
+            });
+            Ok(json!({"message": format!("已自动上传 {count} 个连接配置")}))
+        }
+        .await;
+
+        if let Err(ref err) = res {
+            self.set_status(SyncStatus::Error(err.clone()));
+        }
+        res
     }
 }
 #[cfg(test)]
@@ -525,5 +798,24 @@ mod tests {
         assert_eq!(decrypted, payload);
         assert!(e2ee_decrypt(&encrypted, "wrong-pass").is_err());
         assert!(e2ee_decrypt(&encrypted, "").is_err());
+    }
+
+    #[tokio::test]
+    async fn debounced_auto_upload_coalesces_rapid_changes() {
+        let (tx, rx) = mpsc::channel(16);
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs_c = runs.clone();
+        let handle = tokio::spawn(run_auto_upload_loop(rx, 1, 0, move || {
+            let runs_c = runs_c.clone();
+            async move {
+                runs_c.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        for _ in 0..5 {
+            tx.send(SyncTrigger::LocalChanged).await.unwrap();
+        }
+        tx.send(SyncTrigger::Shutdown).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

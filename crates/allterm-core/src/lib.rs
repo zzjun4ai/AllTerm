@@ -4,19 +4,24 @@ pub mod desktop;
 pub mod files;
 pub mod ftp;
 pub mod monitor;
+pub mod paths;
 pub mod remote;
 pub mod serial;
 pub mod sessions;
 pub mod store;
+pub mod telemetry;
 pub mod telnet;
 pub mod transfers;
 pub mod tunnels;
+pub mod updater;
 pub mod vnc;
 pub mod webdav;
+pub mod window_state;
 
 use std::sync::Arc;
 
 pub struct CoreApp {
+    pub paths: paths::AppPaths,
     pub vnc: vnc::Relays,
     pub store: Arc<store::Store>,
     pub sessions: Arc<sessions::Sessions>,
@@ -27,14 +32,23 @@ pub struct CoreApp {
 
 impl CoreApp {
     pub fn load_default() -> store::Result<Self> {
-        let folder = default_data_dir();
-        if std::env::var_os("ALLTERM_DATA_DIR").is_none() {
+        let app_paths = paths::AppPaths::resolve(paths::APP_SLUG)?;
+        let folder = &app_paths.root_dir;
+        if std::env::var_os("ALLTERM_DATA_DIR").is_none()
+            && std::env::var_os("ZZJUN4AI_APP_HOME").is_none()
+            && !app_paths.is_portable
+        {
             if let Some(parent) = folder.parent() {
-                migrate_legacy_data(&folder, &[parent.join("com.allterm.desktop"), parent.join("allterm")])?;
+                migrate_legacy_data(
+                    folder,
+                    &[parent.join("com.allterm.desktop"), parent.join("allterm")],
+                )?;
             }
         }
-        let store = Arc::new(store::Store::load(folder.join("connections.json"))?);
+        app_paths.cleanup_stale_update_artifacts();
+        let store = Arc::new(store::Store::load(app_paths.connections_file())?);
         Ok(Self {
+            paths: app_paths,
             vnc: vnc::Relays::default(),
             store,
             sessions: Arc::new(sessions::Sessions::default()),
@@ -44,7 +58,7 @@ impl CoreApp {
         })
     }
 
-    /// Clean up stale `.allterm-*.tmp` files in the local data/temp directories if any.
+    /// Clean up active sessions and relays on shutdown.
     pub fn shutdown(&self) {
         self.sessions.close_all();
         self.vnc.close_all();
@@ -52,11 +66,11 @@ impl CoreApp {
 }
 
 pub fn default_data_dir() -> std::path::PathBuf {
-    std::env::var_os("ALLTERM_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
+    paths::AppPaths::resolve(paths::APP_SLUG)
+        .map(|p| p.root_dir)
+        .unwrap_or_else(|_| {
             std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
-                .join("zzjun4ai.allterm.desktop")
+                .join(paths::APP_ID)
         })
 }
 

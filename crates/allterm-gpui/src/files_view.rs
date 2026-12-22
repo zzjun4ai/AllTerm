@@ -262,12 +262,21 @@ impl FilesView {
             self.save_editor(cx);
             return;
         }
-        if ks.modifiers.control && ks.key.eq_ignore_ascii_case("v") {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                if let Ok(txt) = cb.get_text() {
-                    ed.text.push_str(&txt);
-                    cx.notify();
-                }
+        if crate::clipboard::is_paste_keystroke(ks) {
+            if let Some(txt) = crate::clipboard::read_text() {
+                ed.text.push_str(&txt);
+                cx.notify();
+            }
+            return;
+        }
+        if crate::clipboard::is_copy_keystroke(ks) {
+            crate::clipboard::write_text(&ed.text);
+            return;
+        }
+        if crate::clipboard::is_cut_keystroke(ks) {
+            if crate::clipboard::write_text(&ed.text) {
+                ed.text.clear();
+                cx.notify();
             }
             return;
         }
@@ -287,9 +296,17 @@ impl FilesView {
         } else if ks.key == "tab" {
             ed.text.push_str("  ");
             cx.notify();
-        } else if let Some(ch) = &ks.key_char {
-            ed.text.push_str(ch);
-            cx.notify();
+        } else if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+            if let Some(ch) = &ks.key_char {
+                let clean: String = ch
+                    .chars()
+                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                    .collect();
+                if !clean.is_empty() {
+                    ed.text.push_str(&clean);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -577,11 +594,7 @@ pub fn render_files_panel(
                             let k = p.kind;
                             let n = p.name.clone();
                             this.run_file_action(k, n, cx);
-                        } else if ks.key == "backspace" {
-                            p.name.pop();
-                            cx.notify();
-                        } else if let Some(ch) = &ks.key_char {
-                            p.name.push_str(ch);
+                        } else if crate::clipboard::handle_single_line_key(&mut p.name, ks, false) {
                             cx.notify();
                         }
                     }))
@@ -926,8 +939,7 @@ pub fn render_remote_editor_modal(
     let busy = ed.busy;
     let error = ed.error.clone();
 
-    let mut overlay: gpui::Hsla = gpui::rgb(0x000000).into();
-    overlay.a = 0.65;
+    let overlay = theme::modal_backdrop();
 
     Some(
         div()
