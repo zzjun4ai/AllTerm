@@ -15,7 +15,14 @@ static ACCENT_IDX: AtomicU8 = AtomicU8::new(0);
 static DENSITY_IDX: AtomicU8 = AtomicU8::new(0);
 // Font sizes in px
 static UI_FONT_PX: AtomicU8 = AtomicU8::new(13);
+static FILE_FONT_PX: AtomicU8 = AtomicU8::new(13);
 static TERM_FONT_PX: AtomicU8 = AtomicU8::new(14);
+// Terminal cursor style: 0 = bar, 1 = block, 2 = underline
+static TERM_CURSOR_STYLE: AtomicU8 = AtomicU8::new(0);
+static COPY_ON_SELECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RIGHT_CLICK_PASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TERM_FONT_FAMILY: LazyLock<RwLock<String>> =
+    LazyLock::new(|| RwLock::new("Consolas".to_string()));
 
 #[derive(Default, Clone)]
 struct CustomPalette {
@@ -109,8 +116,22 @@ pub fn apply_preferences(prefs: &Preferences) {
     THEME_IDX.store(t, Ordering::Relaxed);
     ACCENT_IDX.store(a, Ordering::Relaxed);
     DENSITY_IDX.store(d, Ordering::Relaxed);
-    UI_FONT_PX.store(prefs.ui_font_size.clamp(12, 16), Ordering::Relaxed);
+    UI_FONT_PX.store(prefs.ui_font_size.clamp(11, 18), Ordering::Relaxed);
+    FILE_FONT_PX.store(prefs.file_font_size.clamp(11, 20), Ordering::Relaxed);
     TERM_FONT_PX.store(prefs.terminal_font_size.clamp(11, 24), Ordering::Relaxed);
+    let cursor = match prefs.terminal_cursor_style.as_str() {
+        "block" => 1,
+        "underline" => 2,
+        _ => 0,
+    };
+    TERM_CURSOR_STYLE.store(cursor, Ordering::Relaxed);
+    COPY_ON_SELECT.store(prefs.copy_on_select, Ordering::Relaxed);
+    RIGHT_CLICK_PASTE.store(prefs.right_click_paste, Ordering::Relaxed);
+    if let Ok(mut fam) = TERM_FONT_FAMILY.write() {
+        let next = prefs.terminal_font_family.trim();
+        fam.clear();
+        fam.push_str(if next.is_empty() { "Consolas" } else { next });
+    }
     crate::i18n::set_language(&prefs.ui_language);
 }
 
@@ -134,10 +155,39 @@ pub fn ui_font_title_px() -> f32 {
     ui_font_px() + 3.0
 }
 
+pub fn file_font_px() -> f32 {
+    FILE_FONT_PX.load(Ordering::Relaxed) as f32
+}
+
+pub fn file_row_height() -> f32 {
+    (file_font_px() + 14.0).max(24.0)
+}
+
 pub fn terminal_font_px() -> f32 {
     TERM_FONT_PX.load(Ordering::Relaxed) as f32
 }
 
+pub fn terminal_font_family() -> String {
+    TERM_FONT_FAMILY
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "Consolas".to_string())
+}
+
+/// 0 = bar, 1 = block, 2 = underline
+pub fn terminal_cursor_style() -> u8 {
+    TERM_CURSOR_STYLE.load(Ordering::Relaxed)
+}
+
+pub fn copy_on_select() -> bool {
+    COPY_ON_SELECT.load(Ordering::Relaxed)
+}
+
+pub fn right_click_paste() -> bool {
+    RIGHT_CLICK_PASTE.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
 pub fn row_height() -> f32 {
     if is_compact() {
         28.0

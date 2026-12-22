@@ -1,20 +1,29 @@
 use crate::bridge::AppBridge;
 use crate::files_view::{render_files_panel, render_remote_editor_modal, FilesView};
 use crate::i18n::{is_en, tr};
-use crate::icons::{icon, Icon};
+use crate::icons::{icon, os_icon_badge, Icon, OsKind};
 use crate::monitor_view::{render_compact_monitor_panel, render_monitor_panel, MonitorView};
 use crate::rdp::RdpPaneView;
-use crate::terminal::{OpenCredentials, SessionStatus, TerminalPaneView};
+use crate::terminal::{OpenCredentials, SessionStatus, TerminalPaneEvent, TerminalPaneView};
 use crate::theme;
-use crate::tooltip::{tip, tip_key};
+use crate::tooltip::tip;
+use crate::ui::right_rail::{
+    parse_history, parse_ports, parse_processes, parse_services, parse_tmux_sessions,
+    render_history_panel, render_ports_panel, render_processes_panel, render_right_activity_bar,
+    render_services_panel, render_snippets_panel, render_tmux_panel, RemoteToolsState,
+};
+use crate::ui::settings_view::render_settings_page;
 use crate::ui::status_bar::render_status_bar;
-use crate::ui::titlebar::render_titlebar;
+use crate::ui::text_input::TextInput;
+use crate::ui::titlebar::{render_left_rail, render_top_bar};
 use crate::ui::update_dialog::render_update_dialog;
 use crate::ui::widgets::{
-    ctx_menu_item, form_field, form_field_err, input_caret, modal_backdrop, rail_icon_btn,
-    setting_pill, setting_row, RailBtnProps,
+    ctx_menu_item, form_field, form_field_err, input_caret, modal_backdrop_sized,
+    render_vertical_scrollbar, setting_pill, setting_row,
 };
 use crate::vnc::VncPaneView;
+use crate::winscp_view::render_winscp_dual_pane;
+use allterm_core::local_shells::{detect_local_shells, resolve_shell_by_id, LocalShellSpec};
 use allterm_core::store::{connection_chain, encrypt, Preferences, Profile, Protocol};
 use allterm_core::telemetry::current_process_memory_mb;
 use allterm_core::tunnels;
@@ -35,21 +44,93 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveSection {
     Workspace,
+    Files,
     Monitor,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Appearance,
     Terminal,
+    Sftp,
+    Highlight,
+    Keybindings,
     Sync,
-    Updates,
+    App,
+    About,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuxTab {
     Files,
     Monitor,
+    History,
+    Snippets,
+    Processes,
+    Ports,
+    Tmux,
+    Services,
+    Tunnels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarSort {
+    Custom,
+    NameAsc,
+    NameDesc,
+    Protocol,
+}
+
+impl SidebarSort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Custom => Self::NameAsc,
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::Protocol,
+            Self::Protocol => Self::Custom,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => tr("自定义顺序", "Custom Order"),
+            Self::NameAsc => tr("名称 A-Z", "Name A-Z"),
+            Self::NameDesc => tr("名称 Z-A", "Name Z-A"),
+            Self::Protocol => tr("按协议", "By Protocol"),
+        }
+    }
+}
+
+pub struct ConfirmPrompt {
+    pub title: String,
+    pub message: String,
+    pub reply: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+#[derive(Clone)]
+pub struct DraggedProfile {
+    pub id: String,
+    pub name: String,
+}
+
+struct DragGhost {
+    label: String,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::accent_mint())
+            .text_size(px(12.0))
+            .text_color(theme::text_primary())
+            .child(self.label.clone())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +154,8 @@ pub enum ActiveInputField {
     TunnelTargetHost,
     TunnelTargetPort,
     UpdaterMirror,
+    RenameTab,
+    NewGroupName,
 }
 
 #[derive(Clone)]
@@ -145,6 +228,22 @@ impl PaneItem {
         }
     }
 
+    pub fn latency_ms(&self, cx: &gpui::App) -> Option<u64> {
+        match self {
+            Self::Terminal(e) => e.read(cx).latency_ms,
+            _ => None,
+        }
+    }
+
+    pub fn set_name(&self, name: String, cx: &mut gpui::App) {
+        if let Self::Terminal(e) = self {
+            e.update(cx, |v, vcx| {
+                v.name = name;
+                vcx.notify();
+            });
+        }
+    }
+
     pub fn focus_pane(&self, window: &mut Window, cx: &mut gpui::App) {
         if let Self::Terminal(e) = self {
             let fh = e.read(cx).focus_handle.clone();
@@ -182,6 +281,8 @@ pub struct ConnectionForm {
     pub has_saved_password: bool,
     pub clear_saved_password: bool,
     pub group: String,
+    pub auto_connect: bool,
+    pub os_icon: String,
     pub ssh_agent: bool,
     pub keyboard_interactive: bool,
     pub key_path: String,
@@ -206,6 +307,8 @@ impl ConnectionForm {
             has_saved_password: false,
             clear_saved_password: false,
             group: "默认分组".into(),
+            auto_connect: false,
+            os_icon: String::new(),
             ssh_agent: false,
             keyboard_interactive: false,
             key_path: String::new(),
@@ -230,6 +333,8 @@ impl ConnectionForm {
             has_saved_password,
             clear_saved_password: false,
             group: p.group.clone(),
+            auto_connect: p.auto_connect,
+            os_icon: p.os_icon.clone(),
             ssh_agent: p.ssh_agent,
             keyboard_interactive: p.keyboard_interactive,
             key_path: p.key_path.clone(),
@@ -248,6 +353,19 @@ pub struct AllTermApp {
     pub focus_handle: FocusHandle,
     pub section: ActiveSection,
     pub profiles: Vec<Profile>,
+    pub groups: Vec<String>,
+    pub local_shells: Vec<LocalShellSpec>,
+    pub local_group_collapsed: bool,
+    pub sidebar_sort: SidebarSort,
+    pub pane_menu_open: Option<(String, String)>,
+    pub pane_zoomed: bool,
+    pub rename_tab_modal: Option<(String, String)>,
+    pub session_log_modal: Option<(String, String)>,
+    pub confirm_prompt: Option<ConfirmPrompt>,
+    pub palette_selected_idx: usize,
+    pub remote_tools: RemoteToolsState,
+    pub sidebar_scroll: gpui::ScrollHandle,
+    pub settings_scroll: gpui::ScrollHandle,
     pub tabs: Vec<TabGroup>,
     pub active_tab: Option<String>,
     pub focused_pane: Option<String>,
@@ -264,6 +382,7 @@ pub struct AllTermApp {
     pub palette_query: String,
     pub sidebar_query: String,
     pub selected_profile_id: Option<String>,
+    pub clipboard_profile: Option<(Profile, bool)>,
     pub collapsed_groups: HashSet<String>,
     pub recent_profile_ids: Vec<String>,
     pub sidebar_width: f32,
@@ -273,6 +392,9 @@ pub struct AllTermApp {
     pub auth_prompt: Option<AuthPrompt>,
     pub conn_form: Option<ConnectionForm>,
     pub active_input: ActiveInputField,
+    pub input_select_all: bool,
+    pub new_group_open: bool,
+    pub new_group_name: String,
     pub global_error: Option<String>,
     pub toast_message: Option<String>,
     pub webdav_url: String,
@@ -280,11 +402,17 @@ pub struct AllTermApp {
     pub webdav_pass: String,
     pub webdav_e2ee_pass: String,
     pub webdav_auto_upload: bool,
+    pub webdav_include_secrets: bool,
     pub webdav_conflict_policy: String,
     pub webdav_status: Option<String>,
+    pub webdav_url_input: Entity<TextInput>,
+    pub webdav_user_input: Entity<TextInput>,
+    pub webdav_pass_input: Entity<TextInput>,
+    pub webdav_e2ee_input: Entity<TextInput>,
     pub sync_tx: tokio::sync::mpsc::Sender<SyncTrigger>,
     pub updater_cfg: UpdaterConfig,
     pub updater_mirror_input: String,
+    pub updater_mirror_input_box: Entity<TextInput>,
     pub update_releases: Vec<GhRelease>,
     pub update_selected_idx: usize,
     pub update_components: Vec<SelectableComponent>,
@@ -307,17 +435,117 @@ impl AllTermApp {
     pub fn new(bridge: Arc<AppBridge>, cx: &mut Context<Self>) -> Self {
         let cfg = bridge.core.store.read();
         let profiles = cfg.profiles;
+        let groups = cfg.groups;
         let dav_cfg = cfg.webdav;
         let prefs = cfg.preferences;
         theme::apply_preferences(&prefs);
         bridge
             .core
             .transfers
+            .set_conflict_policy(&prefs.sftp_conflict_policy);
+        bridge
+            .core
+            .transfers
             .set_concurrency(prefs.transfer_concurrency as usize);
         let monitor_view = cx.new(|_| MonitorView::new(bridge.clone()));
         let files_view = cx.new(|cx| FilesView::new(bridge.clone(), cx));
+        cx.subscribe(&files_view, |this, _, ev: &crate::files_view::FilesViewEvent, cx| {
+            match ev {
+                crate::files_view::FilesViewEvent::SendPathToTerminal(path) => {
+                    let payload = if path.contains(' ') {
+                        format!("'{}'", path.replace('\'', "'\\''"))
+                    } else {
+                        path.clone()
+                    };
+                    let term_ent = this.active_tab.as_ref().and_then(|aid| {
+                        let tab = this.tabs.iter().find(|t| &t.id == aid)?;
+                        let target_sid = this.focused_pane.as_deref();
+                        let pane = target_sid
+                            .and_then(|sid| tab.panes.iter().find(|p| p.session_id(cx) == sid))
+                            .or_else(|| tab.panes.first())?;
+                        match pane {
+                            PaneItem::Terminal(ent) => Some(ent.clone()),
+                            _ => None,
+                        }
+                    });
+                    if let Some(pane) = term_ent {
+                        pane.read(cx).write_input(&payload);
+                        this.show_toast(tr("已发送路径到终端", "Path sent to terminal"), cx);
+                    }
+                }
+            }
+        })
+        .detach();
+        let mut local_shells = detect_local_shells();
+        if local_shells.is_empty() {
+            local_shells.push(resolve_shell_by_id(&prefs.shell));
+        }
         let updater_cfg = UpdaterConfig::load(&bridge.core.paths.updater_file());
         let updater_mirror_input = updater_cfg.mirror_prefix.clone().unwrap_or_default();
+
+        let dav_url_init = dav_cfg.as_ref().map(|d| d.url.clone()).unwrap_or_default();
+        let dav_user_init = dav_cfg.as_ref().map(|d| d.username.clone()).unwrap_or_default();
+        let webdav_url_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("https://dav.example.com/dav/")
+                .with_text(dav_url_init.clone())
+        });
+        let webdav_user_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder(tr("用户名", "Username"))
+                .with_text(dav_user_init.clone())
+        });
+        let webdav_pass_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder(tr("留空保留已保存密码", "Leave empty to keep saved"))
+                .with_masked(true)
+        });
+        let webdav_e2ee_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder(tr("端到端加密口令 (AES-256-GCM)", "E2EE Passphrase"))
+                .with_masked(true)
+        });
+        let mirror_init = updater_mirror_input.clone();
+        let updater_mirror_input_box = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("https://ghproxy.net/")
+                .with_text(mirror_init)
+        });
+
+        // Register unified GPUI confirmation handler (replaces native Windows MessageDialog)
+        let (confirm_tx, mut confirm_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            String,
+            String,
+            tokio::sync::oneshot::Sender<bool>,
+        )>();
+        allterm_core::set_confirm_handler(Arc::new(move |title, message| {
+            let tx = confirm_tx.clone();
+            Box::pin(async move {
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                if tx.send((title, message, rtx)).is_err() {
+                    return false;
+                }
+                rrx.await.unwrap_or(false)
+            })
+        }));
+        cx.spawn(async move |this, cx| {
+            while let Some((title, message, reply)) = confirm_rx.recv().await {
+                if this
+                    .update(cx, |app, cx| {
+                        app.confirm_prompt = Some(ConfirmPrompt {
+                            title,
+                            message,
+                            reply: Some(reply),
+                        });
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Trailing-edge debounced WebDAV auto-upload scheduler (06-webdav-auto-sync.md)
         let (sync_tx, sync_rx) = tokio::sync::mpsc::channel::<SyncTrigger>(16);
@@ -421,11 +649,41 @@ impl AllTermApp {
         })
         .detach();
 
+        // Auto-connect profiles flagged with `auto_connect` on startup
+        let auto_profiles: Vec<Profile> = profiles
+            .iter()
+            .filter(|p| p.auto_connect)
+            .cloned()
+            .collect();
+        if !auto_profiles.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    for prof in auto_profiles {
+                        app.connect_profile(prof, false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+
         Self {
             bridge,
             focus_handle: cx.focus_handle(),
             section: ActiveSection::Workspace,
             profiles,
+            groups,
+            local_shells,
+            local_group_collapsed: true,
+            sidebar_sort: SidebarSort::Custom,
+            pane_menu_open: None,
+            pane_zoomed: false,
+            rename_tab_modal: None,
+            session_log_modal: None,
+            confirm_prompt: None,
+            palette_selected_idx: 0,
+            remote_tools: RemoteToolsState::default(),
+            sidebar_scroll: gpui::ScrollHandle::new(),
+            settings_scroll: gpui::ScrollHandle::new(),
             tabs: Vec::new(),
             active_tab: None,
             focused_pane: None,
@@ -442,6 +700,7 @@ impl AllTermApp {
             palette_query: String::new(),
             sidebar_query: String::new(),
             selected_profile_id: None,
+            clipboard_profile: None,
             collapsed_groups: HashSet::new(),
             recent_profile_ids: Vec::new(),
             sidebar_width: prefs.sidebar_width as f32,
@@ -451,6 +710,9 @@ impl AllTermApp {
             auth_prompt: None,
             conn_form: None,
             active_input: ActiveInputField::None,
+            input_select_all: false,
+            new_group_open: false,
+            new_group_name: String::new(),
             global_error: None,
             toast_message: None,
             webdav_url: dav_cfg.as_ref().map(|d| d.url.clone()).unwrap_or_default(),
@@ -458,14 +720,20 @@ impl AllTermApp {
             webdav_pass: String::new(),
             webdav_e2ee_pass: String::new(),
             webdav_auto_upload: dav_cfg.as_ref().map(|d| d.auto_upload).unwrap_or(false),
+            webdav_include_secrets: false,
             webdav_conflict_policy: dav_cfg
                 .as_ref()
                 .map(|d| d.conflict_policy.clone())
                 .unwrap_or_else(|| "keep_both".into()),
             webdav_status: None,
+            webdav_url_input,
+            webdav_user_input,
+            webdav_pass_input,
+            webdav_e2ee_input,
             sync_tx,
             updater_cfg,
             updater_mirror_input,
+            updater_mirror_input_box,
             update_releases: Vec::new(),
             update_selected_idx: 0,
             update_components: Vec::new(),
@@ -485,8 +753,70 @@ impl AllTermApp {
         }
     }
 
+    pub fn launch_local_shell(&mut self, spec: LocalShellSpec, cx: &mut Context<Self>) {
+        let creds = OpenCredentials {
+            local_shell: Some(spec),
+            ..Default::default()
+        };
+        self.launch_session(None, creds, false, cx);
+    }
+
     pub fn reload_profiles(&mut self) {
-        self.profiles = self.bridge.core.store.read().profiles;
+        let cfg = self.bridge.core.store.read();
+        self.profiles = cfg.profiles;
+        self.groups = cfg.groups;
+    }
+
+    pub fn create_group(&mut self, cx: &mut Context<Self>) {
+        let name = self.new_group_name.trim().to_string();
+        match self.bridge.core.store.add_group(&name) {
+            Ok(()) => {
+                self.new_group_name.clear();
+                self.new_group_open = false;
+                self.active_input = ActiveInputField::None;
+                self.input_select_all = false;
+                self.reload_profiles();
+                self.trigger_auto_sync();
+                self.show_toast(format!("已创建分组：{name}"), cx);
+            }
+            Err(e) => {
+                self.global_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_auto_connect(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        let pid = profile_id.to_string();
+        let mut now_enabled = false;
+        let res = self.bridge.core.store.update(|c| {
+            let p = c
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == pid)
+                .ok_or_else(|| "连接不存在".to_string())?;
+            p.auto_connect = !p.auto_connect;
+            now_enabled = p.auto_connect;
+            Ok(())
+        });
+        match res {
+            Ok(()) => {
+                self.reload_profiles();
+                self.trigger_auto_sync();
+                self.show_toast(
+                    if now_enabled {
+                        tr("已设为启动时自动连接", "Enabled auto-connect on startup")
+                    } else {
+                        tr("已取消启动自动连接", "Disabled auto-connect on startup")
+                    },
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.global_error = Some(e);
+                cx.notify();
+            }
+        }
     }
 
     pub fn trigger_auto_sync(&self) {
@@ -708,8 +1038,14 @@ impl AllTermApp {
                         .core
                         .transfers
                         .set_concurrency(valid.transfer_concurrency as usize);
+                    self.bridge
+                        .core
+                        .transfers
+                        .set_conflict_policy(&valid.sftp_conflict_policy);
                     self.sidebar_width = valid.sidebar_width as f32;
                     self.sidebar_collapsed = valid.sidebar_collapsed;
+                    self.files_view
+                        .update(cx, |fv, fcx| fv.sync_from_preferences(fcx));
                 }
             }
             Err(e) => {
@@ -834,21 +1170,244 @@ impl AllTermApp {
         }
     }
 
+    pub fn send_snippet_to_focused(&mut self, command: &str, cx: &mut Context<Self>) {
+        let target = self.active_tab.as_ref().and_then(|aid| {
+            let tab = self.tabs.iter().find(|t| &t.id == aid)?;
+            self.focused_pane
+                .as_ref()
+                .and_then(|fid| tab.panes.iter().find(|p| p.session_id(cx) == *fid))
+                .or_else(|| tab.panes.first())
+                .cloned()
+        });
+        if let Some(PaneItem::Terminal(term_ent)) = target {
+            let payload = format!("{command}\r");
+            term_ent.read(cx).write_input(&payload);
+            self.show_toast(tr("已发送命令到当前终端", "Snippet sent to terminal"), cx);
+        } else {
+            self.show_toast(tr("请先打开一个终端会话", "Open a terminal session first"), cx);
+        }
+    }
+
+    pub fn copy_text_with_toast(
+        &mut self,
+        text: &str,
+        ok_msg: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if !text.is_empty() && crate::clipboard::write_text(text) {
+            self.show_toast(ok_msg, cx);
+        }
+    }
+
+    pub fn refresh_remote_tool(&mut self, tab: AuxTab, cx: &mut Context<Self>) {
+        let Some((_pid, sid, _)) = self.active_ssh_monitor_target(cx) else {
+            self.remote_tools.loading = false;
+            self.remote_tools.error = None;
+            cx.notify();
+            return;
+        };
+        let cmd = match tab {
+            AuxTab::Tmux => {
+                "if command -v tmux >/dev/null 2>&1; then tmux list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}' 2>/dev/null || true; else echo __NO_TMUX__; fi".to_string()
+            }
+            AuxTab::Processes => {
+                let sort_key = if self.remote_tools.proc_sort_mem {
+                    "-pmem"
+                } else {
+                    "-pcpu"
+                };
+                format!(
+                    "ps -u \"$(id -un)\" -o pid=,pcpu=,pmem=,comm=,args= --sort={sort_key} 2>/dev/null | head -n 40"
+                )
+            }
+            AuxTab::Ports => "ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null".to_string(),
+            AuxTab::Services => {
+                if self.remote_tools.service_system_scope {
+                    "systemctl list-units --type=service --no-pager --no-legend 2>/dev/null | head -n 50".to_string()
+                } else {
+                    "systemctl --user list-units --type=service --no-pager --no-legend 2>/dev/null | head -n 50".to_string()
+                }
+            }
+            AuxTab::History => {
+                "tail -n 120 ~/.bash_history ~/.zsh_history 2>/dev/null | awk '!seen[$0]++'".to_string()
+            }
+            _ => return,
+        };
+        self.remote_tools.session_id = Some(sid.clone());
+        self.remote_tools.loading = true;
+        self.remote_tools.error = None;
+        cx.notify();
+
+        let bridge = self.bridge.clone();
+        let bridge_task = bridge.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        bridge.spawn_tokio(async move {
+            let res = match bridge_task.core.sessions.get(&sid) {
+                Ok(entry) => entry.exec_ssh(&cmd, std::time::Duration::from_secs(6)).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.remote_tools.loading = false;
+                    match res {
+                        Ok(raw) => {
+                            app.remote_tools.error = None;
+                            match tab {
+                                AuxTab::Tmux => {
+                                    let (avail, rows) = parse_tmux_sessions(&raw);
+                                    app.remote_tools.tmux_available = avail;
+                                    app.remote_tools.tmux_sessions = rows;
+                                }
+                                AuxTab::Processes => {
+                                    app.remote_tools.processes = parse_processes(&raw);
+                                }
+                                AuxTab::Ports => {
+                                    app.remote_tools.ports = parse_ports(&raw);
+                                }
+                                AuxTab::Services => {
+                                    app.remote_tools.services = parse_services(&raw);
+                                }
+                                AuxTab::History => {
+                                    app.remote_tools.history = parse_history(&raw);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(e) => app.remote_tools.error = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn run_remote_action(&mut self, command: &str, refresh_tab: AuxTab, cx: &mut Context<Self>) {
+        let Some((_pid, sid, _)) = self.active_ssh_monitor_target(cx) else {
+            return;
+        };
+        let cmd = command.to_string();
+        let bridge = self.bridge.clone();
+        let bridge_task = bridge.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        bridge.spawn_tokio(async move {
+            let res = match bridge_task.core.sessions.get(&sid) {
+                Ok(entry) => entry.exec_ssh(&cmd, std::time::Duration::from_secs(6)).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(_) => {
+                            app.show_toast(tr("操作已执行", "Action executed"), cx);
+                            app.refresh_remote_tool(refresh_tab, cx);
+                        }
+                        Err(e) => app.show_toast(format!("执行失败: {e}"), cx),
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_tabs_left(&mut self, tid: &str, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tid) {
+            let ids: Vec<String> = self.tabs[..idx].iter().map(|t| t.id.clone()).collect();
+            for id in ids {
+                self.close_tab(&id, cx);
+            }
+        }
+    }
+
+    pub fn close_tabs_right(&mut self, tid: &str, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tid) {
+            let ids: Vec<String> = self.tabs[idx + 1..].iter().map(|t| t.id.clone()).collect();
+            for id in ids {
+                self.close_tab(&id, cx);
+            }
+        }
+    }
+
+    pub fn close_other_tabs(&mut self, tid: &str, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != tid)
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            self.close_tab(&id, cx);
+        }
+    }
+
+    pub fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.tabs.iter().map(|t| t.id.clone()).collect();
+        for id in ids {
+            self.close_tab(&id, cx);
+        }
+    }
+
+    pub fn locate_profile_in_sidebar(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if let Some(group) = self
+            .profiles
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.group.clone())
+        {
+            self.sidebar_collapsed = false;
+            self.collapsed_groups.remove(&group);
+            self.selected_profile_id = Some(pid.to_string());
+            cx.notify();
+        }
+    }
+
+    pub fn apply_rename_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some((sid, new_name)) = self.rename_tab_modal.take() {
+            let trimmed = new_name.trim().to_string();
+            if !trimmed.is_empty() {
+                for tab in &self.tabs {
+                    for pane in &tab.panes {
+                        if pane.session_id(cx) == sid {
+                            pane.set_name(trimmed.clone(), cx);
+                        }
+                    }
+                }
+            }
+        }
+        self.active_input = ActiveInputField::None;
+        cx.notify();
+    }
+
     pub fn open_aux_panel(&mut self, tab: AuxTab, cx: &mut Context<Self>) {
         if self.aux_open && self.aux_tab == tab {
             self.aux_open = false;
         } else {
             self.aux_open = true;
             self.aux_tab = tab;
-            if tab == AuxTab::Monitor {
-                if let Some((pid, sid, _)) = self.active_ssh_monitor_target(cx) {
-                    let has_data = self.bridge.core.monitor.latest(&pid).is_some();
-                    if !has_data {
-                        self.monitor_view.update(cx, |mv, mcx| {
-                            mv.trigger_collect(pid, Some(sid), mcx);
-                        });
+            match tab {
+                AuxTab::Monitor => {
+                    if let Some((pid, sid, _)) = self.active_ssh_monitor_target(cx) {
+                        if self.bridge.core.monitor.latest(&pid).is_none() {
+                            self.monitor_view.update(cx, |mv, mcx| {
+                                mv.trigger_collect(pid, Some(sid), mcx);
+                            });
+                        }
                     }
                 }
+                AuxTab::Tmux
+                | AuxTab::Processes
+                | AuxTab::Ports
+                | AuxTab::Services
+                | AuxTab::History => {
+                    self.refresh_remote_tool(tab, cx);
+                }
+                _ => {}
             }
         }
         cx.notify();
@@ -872,8 +1431,19 @@ impl AllTermApp {
     }
 
     fn render_aux_switcher(&self, active_tab: AuxTab, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title_icon, title_text) = match active_tab {
+            AuxTab::Files => (Icon::Folder, tr("远程文件 (SFTP)", "Remote Files")),
+            AuxTab::Monitor => (Icon::Activity, tr("资源监控", "Server Monitor")),
+            AuxTab::History => (Icon::History, tr("历史命令", "Command History")),
+            AuxTab::Snippets => (Icon::Command, tr("快捷命令片段", "Command Snippets")),
+            AuxTab::Processes => (Icon::Cpu, tr("进程管理", "Processes")),
+            AuxTab::Ports => (Icon::PlugConnected, tr("网络端口", "Network Ports")),
+            AuxTab::Tmux => (Icon::LayoutGrid, tr("Tmux 会话", "Tmux Sessions")),
+            AuxTab::Services => (Icon::Adjustments, tr("系统服务", "Services")),
+            AuxTab::Tunnels => (Icon::Network, tr("端口转发隧道", "Port Tunnels")),
+        };
         div()
-            .h(px(34.0))
+            .h(px(36.0))
             .px(px(10.0))
             .bg(theme::bg_surface())
             .border_b_1()
@@ -885,90 +1455,19 @@ impl AllTermApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .p(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(theme::bg_base())
-                    .children([
-                        (
-                            AuxTab::Files,
-                            Icon::Folder,
-                            tr("文件", "Files"),
-                            tr("远程文件传输与管理", "Remote file transfer & management"),
-                        ),
-                        (
-                            AuxTab::Monitor,
-                            Icon::Activity,
-                            tr("资源", "Monitor"),
-                            tr("实时 GPU / 内存 / CPU 监控", "Live GPU / Memory / CPU monitor"),
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(tab, ic, lbl, tip_str)| {
-                        let active = active_tab == tab;
-                        div()
-                            .id(SharedString::from(format!("aux-tab-{lbl}")))
-                            .h(px(24.0))
-                            .px(px(10.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .bg(if active {
-                                theme::bg_elevated()
-                            } else {
-                                theme::bg_base()
-                            })
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .text_size(px(12.0))
-                            .font_weight(if active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme::accent_mint()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .tooltip(tip(tip_str))
-                            .child(icon(
-                                ic,
-                                12.0,
-                                if active {
-                                    theme::accent_mint()
-                                } else {
-                                    theme::text_muted()
-                                },
-                            ))
-                            .child(lbl)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.aux_tab = tab;
-                                    if tab == AuxTab::Monitor {
-                                        if let Some((pid, sid, _)) =
-                                            this.active_ssh_monitor_target(cx)
-                                        {
-                                            if this.bridge.core.monitor.latest(&pid).is_none() {
-                                                this.monitor_view.update(cx, |mv, mcx| {
-                                                    mv.trigger_collect(pid, Some(sid), mcx);
-                                                });
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                    })),
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child(icon(title_icon, 14.0, theme::accent_mint()))
+                    .child(title_text),
             )
             .child(
                 div()
                     .id("aux-panel-close")
                     .w(px(24.0))
                     .h(px(24.0))
-                    .rounded(px(5.0))
+                    .rounded(px(6.0))
                     .hover(|s| s.bg(theme::bg_hover()))
                     .active(|s| s.bg(theme::bg_active()))
                     .cursor_pointer()
@@ -1064,6 +1563,97 @@ impl AllTermApp {
                     .into_any_element()
                 })
             }
+            AuxTab::Tunnels => {
+                let target_ssh = self.active_ssh_monitor_target(cx);
+                let rule_count = self.tunnel_rules.len();
+                div()
+                    .id("aux-tunnels-panel")
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(theme::ui_font_sm_px()))
+                            .text_color(theme::text_muted())
+                            .child(if target_ssh.is_some() {
+                                format!("当前活跃隧道规则：{rule_count} 条")
+                            } else {
+                                tr("请先连接一个 SSH 会话以管理端口转发。", "Connect an SSH session to manage port forwarding.").into()
+                            }),
+                    )
+                    .when_some(target_ssh, |el, (_, sid, sname)| {
+                        let sid_open = sid.clone();
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(theme::bg_base())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::ui_font_sm_px()))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(format!("会话: {sname}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("aux-open-tunnels-modal")
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme::accent_subtle())
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(theme::ui_font_sm_px()))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::accent_mint())
+                                        .child(icon(Icon::Network, 13.0, theme::accent_mint()))
+                                        .child(tr("管理转发规则", "Manage Forwarding Rules"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_tunnels(sid_open.clone(), cx);
+                                            }),
+                                        ),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            AuxTab::Snippets => render_snippets_panel(cx).into_any_element(),
+            AuxTab::Tmux => {
+                let has_ssh = self.active_ssh_monitor_target(cx).is_some();
+                render_tmux_panel(self, has_ssh, cx).into_any_element()
+            }
+            AuxTab::Processes => {
+                let has_ssh = self.active_ssh_monitor_target(cx).is_some();
+                render_processes_panel(self, has_ssh, cx).into_any_element()
+            }
+            AuxTab::Ports => {
+                let has_ssh = self.active_ssh_monitor_target(cx).is_some();
+                render_ports_panel(self, has_ssh, cx).into_any_element()
+            }
+            AuxTab::Services => {
+                let has_ssh = self.active_ssh_monitor_target(cx).is_some();
+                render_services_panel(self, has_ssh, cx).into_any_element()
+            }
+            AuxTab::History => {
+                let has_ssh = self.active_ssh_monitor_target(cx).is_some();
+                render_history_panel(self, has_ssh, cx).into_any_element()
+            }
         }
     }
 
@@ -1097,6 +1687,30 @@ impl AllTermApp {
         map
     }
 
+    fn collect_profile_statuses(&self, cx: &gpui::App) -> HashMap<String, SessionStatus> {
+        let rank = |s: SessionStatus| match s {
+            SessionStatus::Connected => 3,
+            SessionStatus::Connecting => 2,
+            SessionStatus::Error => 1,
+            SessionStatus::Closed => 0,
+        };
+        let mut map: HashMap<String, SessionStatus> = HashMap::new();
+        for tab in &self.tabs {
+            for pane in &tab.panes {
+                if let Some(pid) = pane.profile_id(cx) {
+                    let st = pane.status(cx);
+                    match map.get(&pid) {
+                        Some(&cur) if rank(cur) >= rank(st) => {}
+                        _ => {
+                            map.insert(pid, st);
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
     pub fn launch_session(
         &mut self,
         profile: Option<Profile>,
@@ -1118,9 +1732,56 @@ impl AllTermApp {
                 let prof = profile.unwrap();
                 PaneItem::Vnc(cx.new(move |cx| VncPaneView::new(sid_clone, prof, bridge, cx)))
             }
-            _ => PaneItem::Terminal(cx.new(move |cx| {
-                TerminalPaneView::new(sid_clone, profile, scrollback, creds, bridge, cx)
-            })),
+            _ => {
+                let term_ent = cx.new(move |cx| {
+                    TerminalPaneView::new(sid_clone, profile, scrollback, creds, bridge, cx)
+                });
+                cx.subscribe(&term_ent, |this, ent, ev: &TerminalPaneEvent, cx| {
+                    match ev {
+                        TerminalPaneEvent::Ready(sid) => {
+                            let sid = sid.clone();
+                            this.files_view.update(cx, |fv, fcx| {
+                                fv.navigate_to(sid, ".".into(), false, fcx);
+                                fv.refresh_jobs(fcx);
+                            });
+                        }
+                        TerminalPaneEvent::OpenSftp(sid) => {
+                            let sid = sid.clone();
+                            this.section = ActiveSection::Files;
+                            this.aux_open = false;
+                            this.files_view.update(cx, |fv, fcx| {
+                                fv.navigate_to(sid, ".".into(), false, fcx);
+                                fv.refresh_jobs(fcx);
+                            });
+                            cx.notify();
+                        }
+                        TerminalPaneEvent::Reconnect(_sid) => {
+                            let pid = ent.read(cx).profile_id.clone();
+                            if let Some(pid) = pid {
+                                if let Some(prof) =
+                                    this.profiles.iter().find(|p| p.id == pid).cloned()
+                                {
+                                    this.connect_profile(prof, false, cx);
+                                }
+                            } else {
+                                this.launch_session(None, OpenCredentials::default(), false, cx);
+                            }
+                        }
+                        TerminalPaneEvent::Disconnect(sid) => {
+                            let tab_id = this
+                                .tabs
+                                .iter()
+                                .find(|t| t.panes.iter().any(|p| p.session_id(cx) == *sid))
+                                .map(|t| t.id.clone());
+                            if let Some(tid) = tab_id {
+                                this.close_pane(&tid, sid, cx);
+                            }
+                        }
+                    }
+                })
+                .detach();
+                PaneItem::Terminal(term_ent)
+            }
         };
 
         if split {
@@ -1129,9 +1790,10 @@ impl AllTermApp {
                     if tab.panes.len() < 3 {
                         tab.panes.push(pane);
                         self.focused_pane = Some(sid.clone());
-                        self.pending_focus_pane = Some(sid);
+                        if self.section == ActiveSection::Workspace {
+                            self.pending_focus_pane = Some(sid);
+                        }
                         self.active_input = ActiveInputField::None;
-                        self.section = ActiveSection::Workspace;
                         cx.notify();
                         return;
                     }
@@ -1146,9 +1808,10 @@ impl AllTermApp {
         });
         self.active_tab = Some(tab_id);
         self.focused_pane = Some(sid.clone());
-        self.pending_focus_pane = Some(sid);
+        if self.section == ActiveSection::Workspace {
+            self.pending_focus_pane = Some(sid);
+        }
         self.active_input = ActiveInputField::None;
-        self.section = ActiveSection::Workspace;
         self.palette_open = false;
         cx.notify();
     }
@@ -1296,6 +1959,8 @@ impl AllTermApp {
             } else {
                 String::new()
             },
+            auto_connect: form.auto_connect,
+            os_icon: form.os_icon.clone(),
         };
         let validated = match profile.validate() {
             Ok(p) => p,
@@ -1364,43 +2029,247 @@ impl AllTermApp {
         cx: &mut Context<Self>,
     ) {
         let ks = &ev.keystroke;
-        if ks.modifiers.control && ks.key.eq_ignore_ascii_case("k") && !ks.modifiers.shift {
-            self.palette_open = !self.palette_open;
-            self.context_menu = None;
-            self.active_input = if self.palette_open {
-                ActiveInputField::PaletteQuery
+        if ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt {
+            match ks.key.to_ascii_lowercase().as_str() {
+                "p" => {
+                    self.palette_open = !self.palette_open;
+                    self.context_menu = None;
+                    self.active_input = if self.palette_open {
+                        ActiveInputField::PaletteQuery
+                    } else {
+                        ActiveInputField::None
+                    };
+                    cx.notify();
+                    return;
+                }
+                "b" => {
+                    let next_collapsed = !self.sidebar_collapsed;
+                    self.update_preferences(|p| p.sidebar_collapsed = next_collapsed, cx);
+                    return;
+                }
+                "s" => {
+                    self.section = if self.section == ActiveSection::Settings {
+                        ActiveSection::Workspace
+                    } else {
+                        ActiveSection::Settings
+                    };
+                    self.context_menu = None;
+                    cx.notify();
+                    return;
+                }
+                "t" => {
+                    self.launch_session(None, OpenCredentials::default(), false, cx);
+                    return;
+                }
+                "1" | "!" => {
+                    self.section = ActiveSection::Workspace;
+                    cx.notify();
+                    return;
+                }
+                "2" | "@" => {
+                    self.section = ActiveSection::Monitor;
+                    self.aux_open = false;
+                    cx.notify();
+                    return;
+                }
+                "3" | "#" => {
+                    self.section = ActiveSection::Files;
+                    self.aux_open = false;
+                    if let Some((sid, _)) = self.active_tab.as_ref().and_then(|aid| {
+                        let tab = self.tabs.iter().find(|t| &t.id == aid)?;
+                        let p = tab.panes.first()?;
+                        Some((p.session_id(cx), p.name(cx)))
+                    }) {
+                        self.files_view.update(cx, |fv, fcx| {
+                            if fv.session_id.as_deref() != Some(sid.as_str()) {
+                                fv.load_dir(sid, ".".into(), fcx);
+                            }
+                            fv.refresh_jobs(fcx);
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+                "l" => {
+                    let next_theme = if theme::is_light() { "dark" } else { "light" };
+                    self.update_preferences(|p| p.ui_theme = next_theme.into(), cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if (ks.modifiers.alt && !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("s"))
+            || (ks.modifiers.control && ks.key == ",")
+        {
+            self.section = if self.section == ActiveSection::Settings {
+                ActiveSection::Workspace
             } else {
-                ActiveInputField::None
+                ActiveSection::Settings
             };
-            cx.notify();
-            return;
-        }
-        if ks.modifiers.control && ks.key.eq_ignore_ascii_case("b") && !ks.modifiers.shift {
-            let next_collapsed = !self.sidebar_collapsed;
-            self.update_preferences(|p| p.sidebar_collapsed = next_collapsed, cx);
-            return;
-        }
-        if ks.modifiers.control && ks.key == "," {
-            self.settings_open = !self.settings_open;
             self.context_menu = None;
             cx.notify();
             return;
         }
-        if ks.modifiers.control && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
-            self.launch_session(None, OpenCredentials::default(), false, cx);
-            return;
+        // Selected sidebar SSH host Copy / Cut / Paste / Delete when no text input or modal is active
+        if self.active_input == ActiveInputField::None
+            && !self.palette_open
+            && !self.new_group_open
+            && self.conn_form.is_none()
+            && self.auth_prompt.is_none()
+            && self.tunnels_session.is_none()
+            && self.section == ActiveSection::Workspace
+        {
+            if ks.modifiers.control && !ks.modifiers.shift && !ks.modifiers.alt {
+                match ks.key.to_ascii_lowercase().as_str() {
+                    "c" => {
+                        if let Some(sel_id) = self.selected_profile_id.clone() {
+                            if let Some(prof) =
+                                self.profiles.iter().find(|p| p.id == sel_id).cloned()
+                            {
+                                let name = prof.name.clone();
+                                self.clipboard_profile = Some((prof, false));
+                                self.show_toast(
+                                    Box::leak(format!("已复制连接：{name}").into_boxed_str()),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    "x" => {
+                        if let Some(sel_id) = self.selected_profile_id.clone() {
+                            if let Some(prof) =
+                                self.profiles.iter().find(|p| p.id == sel_id).cloned()
+                            {
+                                let name = prof.name.clone();
+                                self.clipboard_profile = Some((prof, true));
+                                self.show_toast(
+                                    Box::leak(format!("已剪切连接：{name}").into_boxed_str()),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    "v" => {
+                        if let Some((src, is_cut)) = self.clipboard_profile.clone() {
+                            let target_group = self
+                                .selected_profile_id
+                                .as_ref()
+                                .and_then(|id| self.profiles.iter().find(|p| &p.id == id))
+                                .map(|p| p.group.clone())
+                                .unwrap_or_else(|| src.group.clone());
+                            if is_cut {
+                                let src_id = src.id.clone();
+                                let _ = self.bridge.core.store.update(|c| {
+                                    if let Some(p) =
+                                        c.profiles.iter_mut().find(|p| p.id == src_id)
+                                    {
+                                        p.group = target_group;
+                                    }
+                                    Ok(())
+                                });
+                                self.clipboard_profile = None;
+                                self.reload_profiles();
+                                self.show_toast(tr("已移动连接", "Connection moved"), cx);
+                            } else {
+                                let mut copy = src;
+                                copy.id = Uuid::new_v4().to_string();
+                                copy.name = format!("{} (副本)", copy.name);
+                                copy.group = target_group;
+                                let _ = self.bridge.core.store.update(|c| {
+                                    c.profiles.push(copy);
+                                    Ok(())
+                                });
+                                self.reload_profiles();
+                                self.show_toast(tr("已粘贴连接副本", "Connection pasted"), cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if ks.key == "delete" {
+                if let Some(sel_id) = self.selected_profile_id.clone() {
+                    self.delete_profile(&sel_id, cx);
+                    return;
+                }
+            }
+        }
+        if ks.modifiers.control
+            && !ks.modifiers.shift
+            && !ks.modifiers.alt
+            && ks.key.eq_ignore_ascii_case("w")
+            && !self.palette_open
+            && !self.settings_open
+            && !self.update_dialog_open
+            && !self.new_group_open
+            && self.conn_form.is_none()
+            && self.auth_prompt.is_none()
+            && self.tunnels_session.is_none()
+        {
+            if let (Some(tab_id), Some(sid)) = (self.active_tab.clone(), self.focused_pane.clone()) {
+                self.close_pane(&tab_id, &sid, cx);
+                return;
+            }
         }
 
         if ks.key == "escape" {
+            if ks.modifiers.shift
+                && !self.palette_open
+                && self.conn_form.is_none()
+                && self.auth_prompt.is_none()
+                && self.confirm_prompt.is_none()
+            {
+                self.pane_zoomed = !self.pane_zoomed;
+                cx.notify();
+                return;
+            }
             self.palette_open = false;
             self.auth_prompt = None;
             self.conn_form = None;
             self.settings_open = false;
             self.update_dialog_open = false;
+            self.new_group_open = false;
             self.tunnels_session = None;
             self.context_menu = None;
+            self.pane_menu_open = None;
+            self.rename_tab_modal = None;
+            self.session_log_modal = None;
+            if let Some(mut c) = self.confirm_prompt.take() {
+                if let Some(tx) = c.reply.take() {
+                    let _ = tx.send(false);
+                }
+            }
             self.active_input = ActiveInputField::None;
+            self.input_select_all = false;
             cx.notify();
+            return;
+        }
+
+        if self.palette_open && (ks.key == "up" || ks.key == "down") {
+            let pq = self.palette_query.to_lowercase();
+            let count = self
+                .profiles
+                .iter()
+                .filter(|p| {
+                    pq.is_empty()
+                        || p.name.to_lowercase().contains(&pq)
+                        || p.host.to_lowercase().contains(&pq)
+                        || p.username.to_lowercase().contains(&pq)
+                        || p.group.to_lowercase().contains(&pq)
+                })
+                .take(24)
+                .count();
+            if count > 0 {
+                if ks.key == "down" {
+                    self.palette_selected_idx = (self.palette_selected_idx + 1) % count;
+                } else {
+                    self.palette_selected_idx = (self.palette_selected_idx + count - 1) % count;
+                }
+                cx.notify();
+            }
             return;
         }
 
@@ -1474,21 +2343,33 @@ impl AllTermApp {
                 | ActiveInputField::ConnKeyPath => {
                     self.save_connection_form(false, cx);
                 }
+                ActiveInputField::NewGroupName => {
+                    self.create_group(cx);
+                }
+                ActiveInputField::RenameTab => {
+                    self.apply_rename_tab(cx);
+                }
                 ActiveInputField::PaletteQuery => {
                     let pq = self.palette_query.to_lowercase();
-                    if let Some(prof) = self
+                    let matches: Vec<Profile> = self
                         .profiles
                         .iter()
-                        .find(|p| {
+                        .filter(|p| {
                             pq.is_empty()
                                 || p.name.to_lowercase().contains(&pq)
                                 || p.host.to_lowercase().contains(&pq)
                                 || p.username.to_lowercase().contains(&pq)
                                 || p.group.to_lowercase().contains(&pq)
                         })
+                        .take(24)
                         .cloned()
-                    {
+                        .collect();
+                    let idx = self
+                        .palette_selected_idx
+                        .min(matches.len().saturating_sub(1));
+                    if let Some(prof) = matches.get(idx).cloned() {
                         self.palette_open = false;
+                        self.palette_selected_idx = 0;
                         self.active_input = ActiveInputField::None;
                         self.connect_profile(prof, false, cx);
                     }
@@ -1525,20 +2406,24 @@ impl AllTermApp {
             ActiveInputField::TunnelTargetHost => Some(&mut self.tunnel_target_host),
             ActiveInputField::TunnelTargetPort => Some(&mut self.tunnel_target_port),
             ActiveInputField::UpdaterMirror => Some(&mut self.updater_mirror_input),
+            ActiveInputField::NewGroupName => Some(&mut self.new_group_name),
+            ActiveInputField::RenameTab => self.rename_tab_modal.as_mut().map(|(_, name)| name),
             ActiveInputField::None => None,
         };
 
         if let Some(buf) = target {
-            if ks.modifiers.control && !ks.modifiers.alt && ks.key.eq_ignore_ascii_case("a") {
-                return;
-            }
             if crate::clipboard::is_copy_keystroke(ks) {
                 if !is_secret && !buf.is_empty() && crate::clipboard::write_text(buf) {
                     self.show_toast(tr("已复制内容", "Copied"), cx);
                 }
                 return;
             }
-            if crate::clipboard::handle_single_line_key(buf, ks, is_secret) {
+            if crate::clipboard::handle_single_line_key_with_selection(
+                buf,
+                &mut self.input_select_all,
+                ks,
+                is_secret,
+            ) {
                 cx.notify();
             }
         }
@@ -1548,6 +2433,7 @@ impl AllTermApp {
 impl Render for AllTermApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_ssh = self.collect_active_ssh_sessions(cx);
+        let profile_statuses = self.collect_profile_statuses(cx);
         let editor_open = self.files_view.read(cx).editor.is_some();
         let any_modal = self.palette_open
             || self.settings_open
@@ -1603,6 +2489,11 @@ impl Render for AllTermApp {
 
         let query_lower = self.sidebar_query.to_lowercase();
         let mut grouped: BTreeMap<String, Vec<Profile>> = BTreeMap::new();
+        if query_lower.is_empty() {
+            for g in &self.groups {
+                grouped.entry(g.clone()).or_default();
+            }
+        }
         for p in &self.profiles {
             if query_lower.is_empty()
                 || p.name.to_lowercase().contains(&query_lower)
@@ -1613,17 +2504,46 @@ impl Render for AllTermApp {
                 grouped.entry(p.group.clone()).or_default().push(p.clone());
             }
         }
+        for list in grouped.values_mut() {
+            match self.sidebar_sort {
+                SidebarSort::Custom => {}
+                SidebarSort::NameAsc => {
+                    list.sort_by_key(|a| a.name.to_lowercase());
+                }
+                SidebarSort::NameDesc => {
+                    list.sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase()));
+                }
+                SidebarSort::Protocol => {
+                    list.sort_by(|a, b| {
+                        format!("{:?}", a.protocol)
+                            .cmp(&format!("{:?}", b.protocol))
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    });
+                }
+            }
+        }
+        let all_groups_collapsed = grouped
+            .keys()
+            .all(|g| self.collapsed_groups.contains(g))
+            && self.local_group_collapsed;
+        let all_group_keys: Vec<String> = grouped.keys().cloned().collect();
+        let sort_label = self.sidebar_sort.label();
 
         let prefs = self.bridge.core.store.read().preferences;
         theme::apply_preferences(&prefs);
-        let local_label = match prefs.shell.as_str() {
-            "pwsh" => "PowerShell 7",
-            "cmd" => "Command Prompt",
-            _ => "PowerShell",
-        };
+        self.bridge
+            .core
+            .transfers
+            .set_conflict_policy(&prefs.sftp_conflict_policy);
+        let local_label = self
+            .local_shells
+            .iter()
+            .find(|s| s.id == prefs.shell)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| resolve_shell_by_id(&prefs.shell).name);
         let ui_fs = theme::ui_font_px();
         let ui_sm = theme::ui_font_sm_px();
-        let rail_w = if prefs.show_rail_labels { 58.0 } else { 48.0 };
+        let rail_w = 52.0_f32;
         let single_click_open = prefs.single_click_connect;
         let aux_right = prefs.aux_panel_position != "bottom";
 
@@ -1659,234 +2579,260 @@ impl Render for AllTermApp {
                     }
                 }),
             )
-            // Custom Frameless Titlebar (36px zzjun4ai-flat)
-            .child(render_titlebar(self, window, cx))
-            .when_some(self.global_error.clone(), |el, err| {
-                el.child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .bg(theme::bg_elevated())
-                        .border_b_1()
-                        .border_color(theme::status_crit())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(ui_sm))
-                        .text_color(theme::status_crit())
-                        .child(format!("操作失败：{err}"))
-                        .child(
-                            div()
-                                .id("dismiss-global-err")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(theme::bg_surface())
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .cursor_pointer()
-                                .text_color(theme::text_primary())
-                                .child("知道了")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.global_error = None;
-                                        cx.notify();
-                                    }),
-                                ),
-                        ),
-                )
-            })
-            // Workbench Body
+            // Main Horizontal Skeleton: Left Titlebar Rail + Right Area (Top Bar + Body)
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .min_h_0()
-                    // Left Icon Navigation Rail
+                    // Vertical Left Titlebar / Activity Rail (shell-rs inspired)
+                    .child(render_left_rail(self, cx))
+                    // Right Container: Integrated Top Bar + Global Error + Body + Right Activity Bar
                     .child(
                         div()
-                            .w(px(rail_w))
+                            .flex_1()
                             .h_full()
-                            .bg(theme::bg_surface())
-                            .border_r_1()
-                            .border_color(theme::border_subtle())
-                            .py(px(8.0))
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(rail_icon_btn(
-                                RailBtnProps {
-                                    id: "workspace",
-                                    kind: Icon::Terminal,
-                                    label: tr("终端", "Shell"),
-                                    tooltip_text: tr("终端工作台", "Terminal Workbench"),
-                                    shortcut: None,
-                                    active: self.section == ActiveSection::Workspace,
-                                    show_label: prefs.show_rail_labels,
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.section = ActiveSection::Workspace;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(rail_icon_btn(
-                                RailBtnProps {
-                                    id: "monitor",
-                                    kind: Icon::Activity,
-                                    label: tr("监控", "Monitor"),
-                                    tooltip_text: tr("全屏服务器资源监控", "Full Server Monitor"),
-                                    shortcut: None,
-                                    active: self.section == ActiveSection::Monitor,
-                                    show_label: prefs.show_rail_labels,
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.section = ActiveSection::Monitor;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(rail_icon_btn(
-                                RailBtnProps {
-                                    id: "files",
-                                    kind: Icon::Folder,
-                                    label: tr("文件", "Files"),
-                                    tooltip_text: tr("右侧文件传输与管理", "Remote Files Panel"),
-                                    shortcut: None,
-                                    active: self.aux_open && self.aux_tab == AuxTab::Files,
-                                    show_label: prefs.show_rail_labels,
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.open_aux_panel(AuxTab::Files, cx);
-                                }),
-                            ))
-                            .child(rail_icon_btn(
-                                RailBtnProps {
-                                    id: "quick-monitor",
-                                    kind: Icon::Server,
-                                    label: tr("资源", "Stats"),
-                                    tooltip_text: tr(
-                                        "右侧实时资源摘要（GPU / 内存 / CPU）",
-                                        "Live Resource Panel (GPU / Mem / CPU)",
-                                    ),
-                                    shortcut: None,
-                                    active: self.aux_open && self.aux_tab == AuxTab::Monitor,
-                                    show_label: prefs.show_rail_labels,
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.open_aux_panel(AuxTab::Monitor, cx);
-                                }),
-                            ))
+                            // Integrated 40px Top Bar with rounded tabs & rounded window controls
+                            .child(render_top_bar(self, window, cx))
+                            .when_some(self.global_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .px(px(14.0))
+                                        .py(px(8.0))
+                                        .bg(theme::bg_elevated())
+                                        .border_b_1()
+                                        .border_color(theme::status_crit())
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(ui_sm))
+                                        .text_color(theme::status_crit())
+                                        .child(format!("操作失败：{err}"))
+                                        .child(
+                                            div()
+                                                .id("dismiss-global-err")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme::bg_surface())
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .cursor_pointer()
+                                                .text_color(theme::text_primary())
+                                                .child("知道了")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.global_error = None;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
-                                    .w(px(24.0))
-                                    .h(px(1.0))
-                                    .my(px(4.0))
-                                    .bg(theme::border_subtle()),
-                            )
-                            .child(rail_icon_btn(
-                                RailBtnProps {
-                                    id: "sidebar-toggle",
-                                    kind: Icon::PanelLeft,
-                                    label: tr("侧栏", "Sidebar"),
-                                    tooltip_text: tr("折叠或展开连接侧栏", "Toggle Connection Sidebar"),
-                                    shortcut: Some("Ctrl+B"),
-                                    active: !self.sidebar_collapsed,
-                                    show_label: prefs.show_rail_labels,
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    let next = !this.sidebar_collapsed;
-                                    this.update_preferences(|p| p.sidebar_collapsed = next, cx);
-                                }),
-                            ))
-                            .child(div().flex_1())
-                            .child(rail_icon_btn(
-                                RailBtnProps {
-                                    id: "settings",
-                                    kind: Icon::Settings,
-                                    label: tr("设置", "Settings"),
-                                    tooltip_text: tr("工作台与界面设置", "Workbench & UI Settings"),
-                                    shortcut: Some("Ctrl+,"),
-                                    active: self.settings_open,
-                                    show_label: prefs.show_rail_labels,
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.settings_open = !this.settings_open;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    // Collapsible & Resizable Connection Sidebar
-                    .when(!self.sidebar_collapsed, |el| {
+                                    .flex_1()
+                                    .flex()
+                                    .min_h_0()
+                    // Collapsible & Resizable Connection Sidebar (hidden when pane is zoomed)
+                    .when(!self.sidebar_collapsed && !self.pane_zoomed, |el| {
                         el.child(
                             div()
                                 .w(px(self.sidebar_width))
+                                .flex_shrink_0()
+                                .overflow_hidden()
                                 .h_full()
                                 .bg(theme::bg_surface())
                                 .flex()
                                 .flex_col()
                                 .p(px(theme::pad_md()))
                                 .gap(px(8.0))
-                                // Sidebar Header
-                                .child(
+                                // Sidebar Header (always keeps "连接" on left; hides items to its right first)
+                                .child({
+                                    let sw = self.sidebar_width;
+                                    let show_count = sw >= 275.0;
+                                    let show_sort = sw >= 250.0;
+                                    let show_collapse_all = sw >= 225.0;
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(4.0))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(4.0))
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .child(
                                                     div()
                                                         .text_size(px(ui_fs))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(theme::text_primary())
+                                                        .flex_shrink_0()
                                                         .child(tr("连接", "Connections")),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(ui_sm))
-                                                        .text_color(theme::text_muted())
-                                                        .child(format!("({})", self.profiles.len())),
-                                                ),
+                                                .when(show_count, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(ui_sm))
+                                                            .text_color(theme::text_muted())
+                                                            .flex_shrink_0()
+                                                            .child(format!("({})", self.profiles.len())),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
-                                                .id("btn-new-conn")
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(theme::accent_subtle())
-                                                .hover(|s| s.bg(theme::bg_hover()))
-                                                .active(|s| s.bg(theme::bg_active()))
-                                                .cursor_pointer()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(4.0))
-                                                .text_size(px(ui_sm))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::accent_mint())
-                                                .child(icon(Icon::Plus, 13.0, theme::accent_mint()))
-                                                .child(tr("新建", "New"))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.context_menu = None;
-                                                        this.conn_form = Some(ConnectionForm::new_ssh());
-                                                        this.active_input = ActiveInputField::ConnName;
-                                                        window.focus(&this.focus_handle, cx);
-                                                        cx.notify();
-                                                    }),
+                                                .flex_shrink_0()
+                                                .ml_auto()
+                                                .when(show_sort, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("btn-sidebar-sort")
+                                                            .w(px(24.0))
+                                                            .h(px(24.0))
+                                                            .rounded(px(6.0))
+                                                            .flex_shrink_0()
+                                                            .bg(theme::bg_elevated())
+                                                            .hover(|s| s.bg(theme::bg_hover()))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .tooltip(tip(Box::leak(
+                                                                format!("排序: {sort_label} (点击切换)")
+                                                                    .into_boxed_str(),
+                                                            )))
+                                                            .child(icon(Icon::ArrowsSort, 13.0, theme::text_secondary()))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.sidebar_sort = this.sidebar_sort.next();
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(show_collapse_all, |el| {
+                                                    let keys = all_group_keys.clone();
+                                                    el.child(
+                                                        div()
+                                                            .id("btn-sidebar-collapse-all")
+                                                            .w(px(24.0))
+                                                            .h(px(24.0))
+                                                            .rounded(px(6.0))
+                                                            .flex_shrink_0()
+                                                            .bg(theme::bg_elevated())
+                                                            .hover(|s| s.bg(theme::bg_hover()))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .tooltip(tip(if all_groups_collapsed {
+                                                                tr("全部展开分组", "Expand all groups")
+                                                            } else {
+                                                                tr("全部收起分组", "Collapse all groups")
+                                                            }))
+                                                            .child(icon(
+                                                                if all_groups_collapsed {
+                                                                    Icon::ChevronsDown
+                                                                } else {
+                                                                    Icon::ChevronsUp
+                                                                },
+                                                                13.0,
+                                                                theme::text_secondary(),
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    if all_groups_collapsed {
+                                                                        this.collapsed_groups.clear();
+                                                                        this.local_group_collapsed = false;
+                                                                    } else {
+                                                                        for k in &keys {
+                                                                            this.collapsed_groups.insert(k.clone());
+                                                                        }
+                                                                        this.local_group_collapsed = true;
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("btn-new-group")
+                                                        .px(px(6.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .bg(theme::bg_elevated())
+                                                        .hover(|s| s.bg(theme::bg_hover()))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme::text_secondary())
+                                                        .tooltip(tip(tr("新建连接分组", "New Connection Group")))
+                                                        .child(tr("+ 分组", "+ Group"))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, window, cx| {
+                                                                this.context_menu = None;
+                                                                this.new_group_open = true;
+                                                                this.new_group_name.clear();
+                                                                this.active_input = ActiveInputField::NewGroupName;
+                                                                this.input_select_all = false;
+                                                                window.focus(&this.focus_handle, cx);
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-new-conn")
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .bg(theme::accent_subtle())
+                                                        .hover(|s| s.bg(theme::bg_hover()))
+                                                        .active(|s| s.bg(theme::bg_active()))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .text_size(px(ui_sm))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::accent_mint())
+                                                        .child(icon(Icon::Plus, 13.0, theme::accent_mint()))
+                                                        .child(tr("新建", "New"))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, window, cx| {
+                                                                this.context_menu = None;
+                                                                this.conn_form = Some(ConnectionForm::new_ssh());
+                                                                this.active_input = ActiveInputField::ConnName;
+                                                                this.input_select_all = false;
+                                                                window.focus(&this.focus_handle, cx);
+                                                                cx.notify();
+                                                            }),
+                                                        ),
                                                 ),
-                                        ),
-                                )
+                                        )
+                                })
                                 // Search Input with Clear Button
                                 .child(
                                     div()
@@ -1967,68 +2913,154 @@ impl Render for AllTermApp {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
                                                             this.sidebar_query.clear();
+                                                            this.input_select_all = false;
                                                             cx.notify();
                                                         }),
                                                     ),
                                             )
                                         }),
                                 )
-                                // Unambiguous Local Terminal Action Button
+                                // Dynamic Detected Local Shells Group
+                                .when(prefs.show_local_shells_group && !self.local_shells.is_empty(), |el| {
+                                    let collapsed = self.local_group_collapsed;
+                                    let shells_list = self.local_shells.clone();
+                                    let shell_count = shells_list.len();
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id("grp-local-shells")
+                                                    .h(px(24.0))
+                                                    .px(px(4.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(theme::bg_hover()))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.local_group_collapsed = !this.local_group_collapsed;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(icon(
+                                                                if collapsed {
+                                                                    Icon::ChevronRight
+                                                                } else {
+                                                                    Icon::ChevronDown
+                                                                },
+                                                                12.0,
+                                                                theme::text_muted(),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(ui_sm))
+                                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                                    .text_color(theme::text_muted())
+                                                                    .child(format!("{} ({shell_count})", tr("本地终端", "Local Shells"))),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("local-shells-refresh")
+                                                            .p(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .hover(|s| s.bg(theme::bg_active()))
+                                                            .tooltip(tip(tr("重新检测本机可用 Shell", "Re-detect local shells")))
+                                                            .child(icon(Icon::Refresh, 11.0, theme::text_muted()))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    let mut next = detect_local_shells();
+                                                                    if next.is_empty() {
+                                                                        let pref_sh = this.bridge.core.store.read().preferences.shell;
+                                                                        next.push(resolve_shell_by_id(&pref_sh));
+                                                                    }
+                                                                    this.local_shells = next;
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when(!collapsed, |el| {
+                                                el.children(shells_list.into_iter().map(|spec| {
+                                                    let spec_open = spec.clone();
+                                                    let os_kind = OsKind::from_key(&spec.os_icon);
+                                                    div()
+                                                        .id(SharedString::from(format!("lshell-{}", spec.id)))
+                                                        .h(px(28.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme::bg_elevated())
+                                                        .hover(|s| s.bg(theme::bg_hover()))
+                                                        .active(|s| s.bg(theme::bg_active()))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.context_menu = None;
+                                                                this.launch_local_shell(spec_open.clone(), cx);
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .min_w_0()
+                                                                .child(os_icon_badge(os_kind, 16.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(ui_sm))
+                                                                        .text_color(theme::text_primary())
+                                                                        .truncate()
+                                                                        .child(spec.name),
+                                                                ),
+                                                        )
+                                                        .child(icon(Icon::Plus, 11.0, theme::text_muted()))
+                                                }))
+                                            }),
+                                    )
+                                })
+                                // Connection Groups & Items (with visible vertical scrollbar)
                                 .child(
                                     div()
-                                        .id("btn-local-shell")
-                                        .h(px(theme::row_height()))
-                                        .px(px(10.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme::bg_elevated())
-                                        .hover(|s| s.bg(theme::bg_hover()))
-                                        .active(|s| s.bg(theme::bg_active()))
-                                        .cursor_pointer()
+                                        .relative()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex_1()
+                                        .min_h_0()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.context_menu = None;
-                                                this.launch_session(
-                                                    None,
-                                                    OpenCredentials::default(),
-                                                    false,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
                                         .child(
                                             div()
+                                                .id("sidebar-list")
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .pr(px(8.0))
+                                                .track_scroll(&self.sidebar_scroll)
                                                 .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(icon(Icon::Terminal, 14.0, theme::accent_mint()))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(ui_fs))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme::text_primary())
-                                                        .child(if is_en() {
-                                                            format!("Open Local {local_label}")
-                                                        } else {
-                                                            format!("打开本地 {local_label}")
-                                                        }),
-                                                ),
-                                        )
-                                        .child(icon(Icon::Plus, 13.0, theme::text_muted())),
-                                )
-                                // Connection Groups & Items
-                                .child(
-                                    div()
-                                        .id("sidebar-list")
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(10.0))
-                                        .overflow_y_scroll()
+                                                .flex_col()
+                                                .gap(px(10.0))
+                                                .overflow_y_scroll()
                                         .when(grouped.is_empty() && !self.sidebar_query.is_empty(), |el| {
                                             el.child(
                                                 div()
@@ -2072,6 +3104,7 @@ impl Render for AllTermApp {
                                             let is_collapsed =
                                                 self.collapsed_groups.contains(&group);
                                             let group_key = group.clone();
+                                            let group_drop = group.clone();
                                             let count = list.len();
                                             div()
                                                 .flex()
@@ -2084,6 +3117,23 @@ impl Render for AllTermApp {
                                                         .py(px(3.0))
                                                         .rounded(px(4.0))
                                                         .hover(|s| s.bg(theme::bg_hover()))
+                                                        .drag_over::<DraggedProfile>(|s, _, _, _| {
+                                                            s.bg(theme::accent_subtle())
+                                                        })
+                                                        .on_drop::<DraggedProfile>(cx.listener(
+                                                            move |this, dragged: &DraggedProfile, _, cx| {
+                                                                if let Err(e) = this.bridge.core.store.reorder_profile(&dragged.id, None, &group_drop) {
+                                                                    this.show_toast(e, cx);
+                                                                } else {
+                                                                    this.profiles = this.bridge.core.store.read().profiles;
+                                                                    this.groups = this.bridge.core.store.read().groups;
+                                                                    this.sidebar_sort = SidebarSort::Custom;
+                                                                    this.collapsed_groups.remove(&group_drop);
+                                                                    let _ = this.sync_tx.try_send(SyncTrigger::LocalChanged);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
                                                         .cursor_pointer()
                                                         .flex()
                                                         .items_center()
@@ -2136,7 +3186,7 @@ impl Render for AllTermApp {
                                                             Protocol::FtpsImplicit => "FTPS990".to_string(),
                                                             other => format!("{other:?}").to_uppercase(),
                                                         };
-                                                        let proto_col = theme::protocol_badge_color(p.protocol);
+                                                        let _proto_col = theme::protocol_badge_color(p.protocol);
                                                         let is_connected = active_ssh.contains_key(&p.id);
                                                         let is_selected =
                                                             self.selected_profile_id.as_deref() == Some(&p.id);
@@ -2147,22 +3197,61 @@ impl Render for AllTermApp {
                                                         };
                                                         div()
                                                             .id(SharedString::from(format!("prof-{}", p.id)))
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
                                                             .px(px(8.0))
                                                             .py(px(if theme::is_compact() { 5.0 } else { 7.0 }))
-                                                            .rounded(px(6.0))
+                                                            .rounded(px(8.0))
                                                             .bg(if is_selected {
-                                                                theme::bg_elevated()
+                                                                theme::accent_subtle()
                                                             } else {
-                                                                theme::bg_surface()
+                                                                theme::bg_base()
                                                             })
-                                                            .border_l_2()
+                                                            .border_1()
                                                             .border_color(if is_selected {
                                                                 theme::accent_mint()
                                                             } else {
-                                                                theme::bg_surface()
+                                                                theme::border_subtle()
                                                             })
                                                             .hover(|s| s.bg(theme::bg_hover()))
                                                             .active(|s| s.bg(theme::bg_active()))
+                                                            .on_drag(
+                                                                DraggedProfile {
+                                                                    id: p.id.clone(),
+                                                                    name: p.name.clone(),
+                                                                },
+                                                                |drag, _, _, cx| {
+                                                                    cx.new(|_| DragGhost {
+                                                                        label: drag.name.clone(),
+                                                                    })
+                                                                },
+                                                            )
+                                                            .drag_over::<DraggedProfile>(|s, _, _, _| {
+                                                                s.border_t_2().border_color(theme::accent_mint())
+                                                            })
+                                                            .on_drop::<DraggedProfile>({
+                                                                let target_id = p.id.clone();
+                                                                let target_group = p.group.clone();
+                                                                cx.listener(move |this, dragged: &DraggedProfile, _, cx| {
+                                                                    if dragged.id == target_id {
+                                                                        return;
+                                                                    }
+                                                                    if let Err(e) = this.bridge.core.store.reorder_profile(
+                                                                        &dragged.id,
+                                                                        Some(&target_id),
+                                                                        &target_group,
+                                                                    ) {
+                                                                        this.show_toast(e, cx);
+                                                                    } else {
+                                                                        this.profiles = this.bridge.core.store.read().profiles;
+                                                                        this.groups = this.bridge.core.store.read().groups;
+                                                                        this.sidebar_sort = SidebarSort::Custom;
+                                                                        let _ = this.sync_tx.try_send(SyncTrigger::LocalChanged);
+                                                                        cx.notify();
+                                                                    }
+                                                                })
+                                                            })
                                                             .flex()
                                                             .items_center()
                                                             .justify_between()
@@ -2206,18 +3295,24 @@ impl Render for AllTermApp {
                                                                             .flex()
                                                                             .items_center()
                                                                             .gap(px(6.0))
-                                                                            .child(
+                                                                            .child(os_icon_badge(OsKind::detect(&p), 16.0))
+                                                                            .child({
+                                                                                let live_status = profile_statuses.get(&p.id).copied();
+                                                                                let (dot_color, dot_tip) = match live_status {
+                                                                                    Some(SessionStatus::Connected) => (theme::status_ok(), tr("已连接", "Connected")),
+                                                                                    Some(SessionStatus::Connecting) => (theme::status_warn(), tr("连接中", "Connecting")),
+                                                                                    Some(SessionStatus::Error) => (theme::status_crit(), tr("连接失败", "Error")),
+                                                                                    _ => (theme::status_offline(), tr("未连接", "Disconnected")),
+                                                                                };
                                                                                 div()
+                                                                                    .id(SharedString::from(format!("dot-{}", p.id)))
                                                                                     .w(px(7.0))
                                                                                     .h(px(7.0))
-                                                                                    .rounded(px(99.0))
+                                                                                    .rounded_full()
                                                                                     .flex_shrink_0()
-                                                                                    .bg(if is_connected {
-                                                                                        theme::status_ok()
-                                                                                    } else {
-                                                                                        proto_col
-                                                                                    }),
-                                                                            )
+                                                                                    .bg(dot_color)
+                                                                                    .tooltip(tip(dot_tip))
+                                                                            })
                                                                             .child(
                                                                                 div()
                                                                                     .text_size(px(ui_fs))
@@ -2229,7 +3324,18 @@ impl Render for AllTermApp {
                                                                                     .text_color(theme::text_primary())
                                                                                     .truncate()
                                                                                     .child(p.name.clone()),
-                                                                            ),
+                                                                            )
+                                                                            .when(p.auto_connect, |el| {
+                                                                                el.child(
+                                                                                    div()
+                                                                                        .px(px(4.0))
+                                                                                        .rounded(px(3.0))
+                                                                                        .bg(theme::accent_subtle())
+                                                                                        .text_size(px(10.0))
+                                                                                        .text_color(theme::accent_mint())
+                                                                                        .child(tr("自连", "Auto")),
+                                                                                )
+                                                                            }),
                                                                     )
                                                                     .child(
                                                                         div()
@@ -2271,6 +3377,7 @@ impl Render for AllTermApp {
                                                                             .on_mouse_down(
                                                                                 MouseButton::Left,
                                                                                 cx.listener(move |this, _, window, cx| {
+                                                                                    cx.stop_propagation();
                                                                                     this.context_menu = None;
                                                                                     let has_pw = this
                                                                                         .bridge
@@ -2296,31 +3403,8 @@ impl Render for AllTermApp {
                                                     }))
                                                 })
                                         })),
-                                )
-                                // Sidebar Footer
-                                .child(
-                                    div()
-                                        .pt(px(6.0))
-                                        .border_t_1()
-                                        .border_color(theme::border_subtle())
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_size(px(11.0))
-                                        .text_color(theme::text_muted())
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .child(icon(Icon::Shield, 12.0, theme::text_muted()))
-                                                .child(tr("DPAPI 加密保存", "DPAPI Encrypted")),
-                                        )
-                                        .child(if single_click_open {
-                                            tr("单击打开", "Single-click open")
-                                        } else {
-                                            tr("双击打开 · 右键更多", "Double-click · Right-click")
-                                        }),
+                                    )
+                                    .child(render_vertical_scrollbar("sidebar-scrollbar", &self.sidebar_scroll)),
                                 ),
                         )
                         // Sidebar Drag Resize Handle (4px hit target, crisp 1px hairline)
@@ -2366,6 +3450,25 @@ impl Render for AllTermApp {
                                     .flex_col()
                                     .min_w_0()
                                     .child(match self.section {
+                                        ActiveSection::Settings => render_settings_page(self, cx),
+                                        ActiveSection::Files => {
+                                            let fv = self.files_view.clone();
+                                            let active_pair = focused_session_pair.clone();
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .overflow_hidden()
+                                                .child(fv.update(cx, |f_view, f_cx| {
+                                                    render_winscp_dual_pane(
+                                                        f_view,
+                                                        active_pair,
+                                                        window,
+                                                        f_cx,
+                                                    )
+                                                    .into_any_element()
+                                                }))
+                                                .into_any_element()
+                                        }
                                         ActiveSection::Monitor => {
                                             let mon = self.monitor_view.clone();
                                             let app_for_open = app_entity.clone();
@@ -2395,188 +3498,7 @@ impl Render for AllTermApp {
                                             .flex()
                                             .flex_col()
                                             .min_h_0()
-                                            // TabBar
-                                            .child(
-                                                div()
-                                                    .h(px(if theme::is_compact() { 34.0 } else { 38.0 }))
-                                                    .px(px(8.0))
-                                                    .bg(theme::bg_surface())
-                                                    .border_b_1()
-                                                    .border_color(theme::border_subtle())
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        div()
-                                                            .id("tabs-scroll")
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .overflow_x_scroll()
-                                                            .children(self.tabs.iter().map(|t| {
-                                                                let tid = t.id.clone();
-                                                                let tid_close = t.id.clone();
-                                                                let is_active =
-                                                                    self.active_tab.as_deref() == Some(&t.id);
-                                                                let first_pane = t.panes.first();
-                                                                let tab_status = first_pane
-                                                                    .map(|p| p.status(cx))
-                                                                    .unwrap_or(SessionStatus::Closed);
-                                                                let title = t
-                                                                    .panes
-                                                                    .iter()
-                                                                    .map(|p| p.name(cx))
-                                                                    .collect::<Vec<_>>()
-                                                                    .join(" / ");
-                                                                let first_sid = first_pane.map(|p| p.session_id(cx));
-                                                                div()
-                                                                    .id(SharedString::from(format!("tab-{}", t.id)))
-                                                                    .h(px(if theme::is_compact() { 26.0 } else { 30.0 }))
-                                                                    .px(px(10.0))
-                                                                    .rounded(px(6.0))
-                                                                    .bg(if is_active {
-                                                                        theme::bg_elevated()
-                                                                    } else {
-                                                                        theme::bg_surface()
-                                                                    })
-                                                                    .border_b_2()
-                                                                    .border_color(if is_active {
-                                                                        theme::accent_mint()
-                                                                    } else {
-                                                                        theme::bg_surface()
-                                                                    })
-                                                                    .hover(|s| s.bg(theme::bg_hover()))
-                                                                    .active(|s| s.bg(theme::bg_active()))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(7.0))
-                                                                    .flex_shrink_0()
-                                                                    .cursor_pointer()
-                                                                    .text_size(px(ui_sm))
-                                                                    .font_weight(if is_active {
-                                                                        gpui::FontWeight::SEMIBOLD
-                                                                    } else {
-                                                                        gpui::FontWeight::NORMAL
-                                                                    })
-                                                                    .text_color(if is_active {
-                                                                        theme::text_primary()
-                                                                    } else {
-                                                                        theme::text_muted()
-                                                                    })
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        cx.listener(move |this, _, _, cx| {
-                                                                            this.active_tab = Some(tid.clone());
-                                                                            this.active_input = ActiveInputField::None;
-                                                                            if let Some(sid) = first_sid.clone() {
-                                                                                this.focused_pane = Some(sid.clone());
-                                                                                this.pending_focus_pane = Some(sid);
-                                                                            }
-                                                                            cx.notify();
-                                                                        }),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .w(px(7.0))
-                                                                            .h(px(7.0))
-                                                                            .rounded(px(99.0))
-                                                                            .bg(tab_status.color()),
-                                                                    )
-                                                                    .child(title)
-                                                                    .when(tab_status == SessionStatus::Closed || tab_status == SessionStatus::Error, |el| {
-                                                                        el.child(
-                                                                            div()
-                                                                                .text_size(px(11.0))
-                                                                                .text_color(tab_status.color())
-                                                                                .child(tab_status.label()),
-                                                                        )
-                                                                    })
-                                                                    .child(
-                                                                        div()
-                                                                            .id(SharedString::from(format!(
-                                                                                "tab-close-{}",
-                                                                                t.id
-                                                                            )))
-                                                                            .p(px(2.0))
-                                                                            .rounded(px(4.0))
-                                                                            .hover(|s| s.bg(theme::bg_active()))
-                                                                            .child(icon(Icon::Close, 11.0, theme::text_muted()))
-                                                                            .on_mouse_down(
-                                                                                MouseButton::Left,
-                                                                                cx.listener(move |this, _, _, cx| {
-                                                                                    this.close_tab(&tid_close, cx);
-                                                                                }),
-                                                                            ),
-                                                                    )
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("tab-add-local")
-                                                            .w(px(28.0))
-                                                            .h(px(28.0))
-                                                            .rounded(px(6.0))
-                                                            .hover(|s| s.bg(theme::bg_hover()))
-                                                            .active(|s| s.bg(theme::bg_active()))
-                                                            .cursor_pointer()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .tooltip(tip_key(
-                                                                tr("新建本地终端标签", "New local terminal tab"),
-                                                                "Ctrl+Shift+T",
-                                                            ))
-                                                            .child(icon(Icon::Plus, 14.0, theme::accent_mint()))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(|this, _, _, cx| {
-                                                                    this.launch_session(
-                                                                        None,
-                                                                        OpenCredentials::default(),
-                                                                        false,
-                                                                        cx,
-                                                                    );
-                                                                }),
-                                                            ),
-                                                    )
-                                                    .when(
-                                                        active_tab_ref.is_some_and(|t| t.panes.len() < 3),
-                                                        |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .id("tab-split")
-                                                                    .px(px(8.0))
-                                                                    .h(px(28.0))
-                                                                    .rounded(px(6.0))
-                                                                    .hover(|s| s.bg(theme::bg_hover()))
-                                                                    .active(|s| s.bg(theme::bg_active()))
-                                                                    .cursor_pointer()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(5.0))
-                                                                    .text_size(px(ui_sm))
-                                                                    .text_color(theme::text_secondary())
-                                                                    .tooltip(tip(tr("在当前标签新增分屏窗格", "Split pane in current tab")))
-                                                                    .child(icon(Icon::Split, 13.0, theme::text_muted()))
-                                                                    .child(tr("分屏", "Split"))
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        cx.listener(|this, _, _, cx| {
-                                                                            this.launch_session(
-                                                                                None,
-                                                                                OpenCredentials::default(),
-                                                                                true,
-                                                                                cx,
-                                                                            );
-                                                                        }),
-                                                                    ),
-                                                            )
-                                                        },
-                                                    ),
-                                            )
-                                            // Panes or Practical Welcome Screen
+                                            // Panes or Practical Welcome Screen (tabs live in integrated top bar)
                                             .child(match active_tab_ref {
                                                 None => {
                                                     let mut quick_list: Vec<Profile> = self
@@ -2741,7 +3663,7 @@ impl Render for AllTermApp {
                                                                                             .flex()
                                                                                             .items_center()
                                                                                             .gap(px(8.0))
-                                                                                            .child(icon(Icon::Server, 13.0, theme::protocol_badge_color(p.protocol)))
+                                                                                            .child(os_icon_badge(OsKind::detect(&p), 18.0))
                                                                                             .child(
                                                                                                 div()
                                                                                                     .text_size(px(ui_fs))
@@ -2769,10 +3691,10 @@ impl Render for AllTermApp {
                                                                         .gap(px(16.0))
                                                                         .text_size(px(ui_sm))
                                                                         .text_color(theme::text_muted())
-                                                                        .child(tr("Ctrl+K  搜索连接", "Ctrl+K  Search"))
+                                                                        .child(tr("Ctrl+Shift+P  搜索连接", "Ctrl+Shift+P  Search"))
                                                                         .child(tr("Ctrl+Shift+T  新建终端", "Ctrl+Shift+T  New Shell"))
-                                                                        .child(tr("Ctrl+B  折叠侧栏", "Ctrl+B  Sidebar"))
-                                                                        .child(tr("Ctrl+,  界面设置", "Ctrl+,  Settings")),
+                                                                        .child(tr("Ctrl+Shift+B  折叠侧栏", "Ctrl+Shift+B  Sidebar"))
+                                                                        .child(tr("Ctrl+Shift+S  界面设置", "Ctrl+Shift+S  Settings")),
                                                                 ),
                                                         )
                                                         .into_any_element()
@@ -2798,7 +3720,6 @@ impl Render for AllTermApp {
                                                                 focused_session_id.as_deref() == Some(sid.as_str());
                                                             let tid_c = tid.clone();
                                                             let sid_c = sid.clone();
-                                                            let sid_res = sid.clone();
                                                             let sid_focus = sid.clone();
                                                             let sid_reconn = sid.clone();
                                                             let sid_reconn2 = sid.clone();
@@ -2822,6 +3743,7 @@ impl Render for AllTermApp {
                                                                 .flex_1()
                                                                 .h_full()
                                                                 .min_w_0()
+                                                                .overflow_hidden()
                                                                 .bg(theme::bg_base())
                                                                 .flex()
                                                                 .flex_col()
@@ -2914,6 +3836,7 @@ impl Render for AllTermApp {
                                                                                                 .on_mouse_down(
                                                                                                     MouseButton::Left,
                                                                                                     cx.listener(move |this, _, _, cx| {
+                                                                                                        cx.stop_propagation();
                                                                                                         this.reconnect_pane(&sid_reconn, cx);
                                                                                                     }),
                                                                                                 ),
@@ -2938,6 +3861,7 @@ impl Render for AllTermApp {
                                                                                                     .on_mouse_down(
                                                                                                         MouseButton::Left,
                                                                                                         cx.listener(move |this, _, window, cx| {
+                                                                                                            cx.stop_propagation();
                                                                                                             this.prompt_reauth_for_pane(&sid_reauth, window, cx);
                                                                                                         }),
                                                                                                     ),
@@ -2946,64 +3870,62 @@ impl Render for AllTermApp {
                                                                                     },
                                                                                 )
                                                                                 .when(is_ssh && pstatus == SessionStatus::Connected, |el| {
-                                                                                    let pid_mon = pid_opt.clone().unwrap();
-                                                                                    let sid_tun = sid_res.clone();
-                                                                                    let sid_pass = sid_res.clone();
+                                                                                    let lat = pane.latency_ms(cx);
+                                                                                    let lat_color = match lat {
+                                                                                        Some(ms) if ms < 80 => theme::status_ok(),
+                                                                                        Some(ms) if ms <= 200 => theme::status_warn(),
+                                                                                        Some(_) => theme::status_crit(),
+                                                                                        None => theme::text_muted(),
+                                                                                    };
+                                                                                    let lat_text = match lat {
+                                                                                        Some(ms) => format!("{ms} ms"),
+                                                                                        None => "-- ms".to_string(),
+                                                                                    };
                                                                                     el.child(
                                                                                         div()
-                                                                                            .id(SharedString::from(format!("pane-tun-{sid}")))
+                                                                                            .id(SharedString::from(format!("pane-lat-{sid}")))
                                                                                             .h(px(22.0))
-                                                                                            .px(px(7.0))
-                                                                                            .rounded(px(4.0))
-                                                                                            .hover(|s| s.bg(theme::bg_hover()))
-                                                                                            .active(|s| s.bg(theme::bg_active()))
-                                                                                            .cursor_pointer()
+                                                                                            .px(px(6.0))
+                                                                                            .rounded(px(5.0))
                                                                                             .flex()
                                                                                             .items_center()
-                                                                                            .justify_center()
                                                                                             .text_size(px(11.0))
-                                                                                            .text_color(theme::accent_blue())
-                                                                                            .tooltip(tip(tr("配置 SSH 端口转发隧道", "SSH port forwarding tunnels")))
-                                                                                            .child(tr("隧道", "Tunnels"))
-                                                                                            .on_mouse_down(
-                                                                                                MouseButton::Left,
-                                                                                                cx.listener(move |this, _, _, cx| {
-                                                                                                    this.open_tunnels(sid_tun.clone(), cx);
-                                                                                                }),
-                                                                                            ),
+                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                            .text_color(lat_color)
+                                                                                            .tooltip(tip(tr("SSH 实时往返延迟", "SSH round-trip latency")))
+                                                                                            .child(lat_text),
                                                                                     )
-                                                                                    .child(
-                                                                                        div()
-                                                                                            .id(SharedString::from(format!("pane-mon-{sid}")))
-                                                                                            .h(px(22.0))
-                                                                                            .px(px(7.0))
-                                                                                            .rounded(px(4.0))
-                                                                                            .hover(|s| s.bg(theme::bg_hover()))
-                                                                                            .active(|s| s.bg(theme::bg_active()))
-                                                                                            .cursor_pointer()
-                                                                                            .flex()
-                                                                                            .items_center()
-                                                                                            .justify_center()
-                                                                                            .gap(px(4.0))
-                                                                                            .text_size(px(11.0))
-                                                                                            .text_color(theme::accent_mint())
-                                                                                            .tooltip(tip(tr("在右侧实时查看 GPU / 内存 / CPU 占用", "Live GPU / Memory / CPU panel")))
-                                                                                            .child(icon(Icon::Activity, 11.0, theme::accent_mint()))
-                                                                                            .child(tr("资源", "Stats"))
-                                                                                            .on_mouse_down(
-                                                                                                MouseButton::Left,
-                                                                                                cx.listener(move |this, _, _, cx| {
-                                                                                                    this.aux_open = true;
-                                                                                                    this.aux_tab = AuxTab::Monitor;
-                                                                                                    let pid_c = pid_mon.clone();
-                                                                                                    let sid_c = sid_pass.clone();
-                                                                                                    this.monitor_view.update(cx, |mv, mcx| {
-                                                                                                        mv.trigger_collect(pid_c, Some(sid_c), mcx);
-                                                                                                    });
-                                                                                                    cx.notify();
-                                                                                                }),
-                                                                                            ),
-                                                                                    )
+                                                                                })
+                                                                                .child({
+                                                                                    let tid_m = tid_c.clone();
+                                                                                    let sid_m = sid_c.clone();
+                                                                                    let menu_open_here = self.pane_menu_open.as_ref().is_some_and(|(t, s)| t == &tid_m && s == &sid_m);
+                                                                                    div()
+                                                                                        .id(SharedString::from(format!("pane-more-{sid}")))
+                                                                                        .w(px(24.0))
+                                                                                        .h(px(22.0))
+                                                                                        .rounded(px(5.0))
+                                                                                        .bg(if menu_open_here { theme::bg_elevated() } else { theme::bg_surface() })
+                                                                                        .hover(|s| s.bg(theme::bg_hover()))
+                                                                                        .active(|s| s.bg(theme::bg_active()))
+                                                                                        .cursor_pointer()
+                                                                                        .flex()
+                                                                                        .items_center()
+                                                                                        .justify_center()
+                                                                                        .tooltip(tip(tr("更多会话操作", "More session actions")))
+                                                                                        .child(icon(Icon::Dots, 14.0, theme::text_secondary()))
+                                                                                        .on_mouse_down(
+                                                                                            MouseButton::Left,
+                                                                                            cx.listener(move |this, _, _, cx| {
+                                                                                                cx.stop_propagation();
+                                                                                                if menu_open_here {
+                                                                                                    this.pane_menu_open = None;
+                                                                                                } else {
+                                                                                                    this.pane_menu_open = Some((tid_m.clone(), sid_m.clone()));
+                                                                                                }
+                                                                                                cx.notify();
+                                                                                            }),
+                                                                                        )
                                                                                 })
                                                                                 .child(
                                                                                     div()
@@ -3022,6 +3944,7 @@ impl Render for AllTermApp {
                                                                                         .on_mouse_down(
                                                                                             MouseButton::Left,
                                                                                             cx.listener(move |this, _, _, cx| {
+                                                                                                cx.stop_propagation();
                                                                                                 this.close_pane(&tid_c, &sid_c, cx);
                                                                                             }),
                                                                                         ),
@@ -3108,6 +4031,7 @@ impl Render for AllTermApp {
                                                                     div()
                                                                         .flex_1()
                                                                         .min_h_0()
+                                                                        .overflow_hidden()
                                                                         .child(pane_el),
                                                                 )
                                                         }))
@@ -3138,8 +4062,13 @@ impl Render for AllTermApp {
                                         )
                                     }),
                             )
-                            // Right Auxiliary Panel (default: aux_panel_position == "right")
-                            .when(self.aux_open && aux_right, |el| {
+                            // Right Auxiliary Panel (hidden in full-screen Files/Monitor or when zoomed)
+                            .when(
+                                self.aux_open
+                                    && aux_right
+                                    && !self.pane_zoomed
+                                    && !matches!(self.section, ActiveSection::Files | ActiveSection::Monitor),
+                                |el| {
                                 let aux_tab = self.aux_tab;
                                 let body = self.render_aux_body(
                                     focused_session_pair.clone(),
@@ -3158,8 +4087,12 @@ impl Render for AllTermApp {
                                         .child(self.render_aux_switcher(aux_tab, cx))
                                         .child(div().flex_1().min_h_0().child(body)),
                                 )
-                            }),
+                            })
+                            // Dedicated 44px Right Activity Bar (shell-rs inspired)
+                            .child(render_right_activity_bar(self, cx)),
                     ),
+                                ),
+                        ),
             )
             // Standardized 24px Statusbar (WebDAV SyncBadge + Update + Session + GPU + RAM + Version)
             .child(render_status_bar(
@@ -3168,7 +4101,7 @@ impl Render for AllTermApp {
                 active_ssh.len(),
                 cx,
             ))
-            // Command Palette Modal
+            // Command Palette Modal (Fixed 560x440, redesigned)
             .when(self.palette_open, |el| {
                 let pq = self.palette_query.to_lowercase();
                 let matches: Vec<Profile> = self
@@ -3178,84 +4111,183 @@ impl Render for AllTermApp {
                         pq.is_empty()
                             || p.name.to_lowercase().contains(&pq)
                             || p.host.to_lowercase().contains(&pq)
+                            || p.username.to_lowercase().contains(&pq)
+                            || p.group.to_lowercase().contains(&pq)
                     })
-                    .take(12)
+                    .take(24)
                     .cloned()
                     .collect();
-                el.child(modal_backdrop(
-                    "快速打开 [Ctrl+K]",
+                let sel_idx = self.palette_selected_idx.min(matches.len().saturating_sub(1));
+                el.child(modal_backdrop_sized(
+                    tr("快速打开", "Quick Open"),
+                    560.0,
+                    Some(440.0),
                     cx.listener(|this, _, _, cx| {
                         this.palette_open = false;
                         this.active_input = ActiveInputField::None;
                         cx.notify();
                     }),
                     div()
+                        .flex_1()
+                        .min_h_0()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
+                                .h(px(36.0))
                                 .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(8.0))
                                 .bg(theme::bg_base())
                                 .border_1()
                                 .border_color(theme::accent_mint())
                                 .flex()
                                 .items_center()
-                                .gap(px(1.0))
-                                .text_xs()
-                                .when(!self.palette_query.is_empty(), |el| {
-                                    el.text_color(theme::text_primary())
-                                        .child(self.palette_query.clone())
-                                })
-                                .when(
-                                    self.active_input == ActiveInputField::PaletteQuery,
-                                    |el| el.child(input_caret()),
-                                )
-                                .when(self.palette_query.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_color(theme::text_muted())
-                                            .child("输入连接名称或主机…"),
-                                    )
-                                }),
-                        )
-                        .children(matches.into_iter().map(|p| {
-                            let prof = p.clone();
-                            div()
-                                .id(SharedString::from(format!("pal-{}", p.id)))
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(5.0))
-                                .bg(theme::bg_base())
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .cursor_pointer()
-                                .flex()
-                                .justify_between()
-                                .text_xs()
-                                .child(p.name.clone())
+                                .gap(px(8.0))
+                                .child(icon(Icon::Search, 14.0, theme::accent_mint()))
                                 .child(
                                     div()
-                                        .text_color(theme::text_muted())
-                                        .child(format!("{}@{}", p.username, p.host)),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.palette_open = false;
-                                        this.active_input = ActiveInputField::None;
-                                        this.connect_profile(prof.clone(), false, cx);
-                                    }),
-                                )
-                        })),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(1.0))
+                                        .text_size(px(ui_fs))
+                                        .when(!self.palette_query.is_empty(), |el| {
+                                            el.text_color(theme::text_primary())
+                                                .child(self.palette_query.clone())
+                                        })
+                                        .when(
+                                            self.active_input == ActiveInputField::PaletteQuery,
+                                            |el| el.child(input_caret()),
+                                        )
+                                        .when(self.palette_query.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(theme::text_muted())
+                                                    .child(tr("输入连接名称、主机、用户名或分组…", "Type name, host, user, or group…")),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("palette-results")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .when(matches.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .py(px(28.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(ui_sm))
+                                            .text_color(theme::text_muted())
+                                            .child(tr("未找到匹配的连接", "No matching connections")),
+                                    )
+                                })
+                                .children(matches.into_iter().enumerate().map(|(idx, p)| {
+                                    let prof = p.clone();
+                                    let is_sel = idx == sel_idx;
+                                    let proto_tag = format!("{:?}", p.protocol).to_uppercase();
+                                    div()
+                                        .id(SharedString::from(format!("pal-{}", p.id)))
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .rounded(px(8.0))
+                                        .bg(if is_sel {
+                                            theme::accent_subtle()
+                                        } else {
+                                            theme::bg_base()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            theme::accent_mint()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.palette_open = false;
+                                                this.active_input = ActiveInputField::None;
+                                                this.connect_profile(prof.clone(), false, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .min_w_0()
+                                                .child(os_icon_badge(OsKind::detect(&p), 18.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(ui_fs))
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme::text_primary())
+                                                                .truncate()
+                                                                .child(p.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme::text_muted())
+                                                                .truncate()
+                                                                .child(format!("{}@{}:{} · {}", p.username, p.host, p.port, p.group)),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme::bg_elevated())
+                                                .text_size(px(10.0))
+                                                .text_color(theme::protocol_badge_color(p.protocol))
+                                                .child(proto_tag),
+                                        )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.0))
+                                .text_color(theme::text_muted())
+                                .child(tr("Enter 连接 · Esc 关闭", "Enter to connect · Esc to close"))
+                                .child(tr("点击任意连接立即打开", "Click any host to open")),
+                        ),
                 ))
             })
-            // Auth Prompt Modal
+            // Auth Prompt Modal (Fixed 420x270)
             .when_some(self.auth_prompt.as_ref(), |el, prompt| {
                 let masked = "*".repeat(prompt.password.chars().count());
-                el.child(modal_backdrop(
+                el.child(modal_backdrop_sized(
                     &format!("连接 {}", prompt.profile.name),
+                    420.0,
+                    Some(270.0),
                     cx.listener(|this, _, _, cx| {
                         this.auth_prompt = None;
                         this.active_input = ActiveInputField::None;
@@ -3365,14 +4397,20 @@ impl Render for AllTermApp {
                 let show_user = form.protocol.password();
                 let show_ssh_auth = form.protocol == Protocol::Ssh;
                 let show_advanced = form.show_advanced;
-                el.child(modal_backdrop(
+                el.child(modal_backdrop_sized(
                     title,
+                    560.0,
+                    Some(560.0),
                     cx.listener(|this, _, _, cx| {
                         this.conn_form = None;
                         this.active_input = ActiveInputField::None;
                         cx.notify();
                     }),
                     div()
+                        .id("conn-form-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
@@ -3712,7 +4750,78 @@ impl Render for AllTermApp {
                                     }),
                             )
                         })
-                        // Section 4: Collapsible Advanced Options
+                        // Section 4: OS Icon & Startup Auto-Connect
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .pt(px(4.0))
+                                .border_t_1()
+                                .border_color(theme::border_subtle())
+                                .child(setting_row(
+                                    tr("启动时自动连接", "Auto-connect on Startup"),
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(setting_pill(
+                                            "conn-auto-on",
+                                            tr("开启", "On"),
+                                            form.auto_connect,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(f) = this.conn_form.as_mut() {
+                                                    f.auto_connect = true;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(setting_pill(
+                                            "conn-auto-off",
+                                            tr("关闭", "Off"),
+                                            !form.auto_connect,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(f) = this.conn_form.as_mut() {
+                                                    f.auto_connect = false;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme::text_secondary())
+                                                .child(tr("系统图标（留空或选自动将按名称/主机智能识别）", "OS Icon (auto-detected from name/host)")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .children(OsKind::all_selectable().iter().map(|&kind| {
+                                                    let key = kind.as_key().to_string();
+                                                    let active = OsKind::from_key(&form.os_icon) == kind;
+                                                    setting_pill(
+                                                        &format!("conn-os-{}", if key.is_empty() { "auto" } else { &key }),
+                                                        kind.label(),
+                                                        active,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            if let Some(f) = this.conn_form.as_mut() {
+                                                                f.os_icon = key.clone();
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                })),
+                                        ),
+                                ),
+                        )
+                        // Section 5: Collapsible Advanced Options
                         .when(show_ssh_auth || form.protocol.ftps_tls(), |el| {
                             el.child(
                                 div()
@@ -3864,17 +4973,22 @@ impl Render for AllTermApp {
                         ),
                 ))
             })
-            // Settings Modal (Tabbed: UI & Interaction / Terminal & Security / WebDAV Sync)
-            .when(self.settings_open, |el| {
+            // Settings Modal removed: Settings is now a full-page integrated workspace (ActiveSection::Settings).
+            .when(false, |el| {
                 let hosts = self.bridge.core.store.read().hosts;
+                let auto_profiles_list = self.profiles.clone();
                 let active_tab = self.settings_tab;
-                el.child(modal_backdrop(
+                el.child(modal_backdrop_sized(
                     tr("工作台设置", "Workbench Settings"),
+                    640.0,
+                    Some(540.0),
                     cx.listener(|this, _, _, cx| {
                         this.settings_open = false;
                         cx.notify();
                     }),
                     div()
+                        .flex_1()
+                        .min_h_0()
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
@@ -3882,16 +4996,17 @@ impl Render for AllTermApp {
                         // Settings Tabs
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .gap(px(6.0))
                                 .p(px(3.0))
                                 .rounded(px(7.0))
                                 .bg(theme::bg_base())
                                 .children([
-                                    (SettingsTab::Appearance, tr("界面与交互", "Appearance")),
-                                    (SettingsTab::Terminal, tr("终端与安全", "Terminal")),
+                                    (SettingsTab::Appearance, tr("外观", "Appearance")),
+                                    (SettingsTab::Terminal, tr("终端", "Terminal")),
                                     (SettingsTab::Sync, tr("WebDAV 同步", "WebDAV")),
-                                    (SettingsTab::Updates, tr("更新与目录", "Updates")),
+                                    (SettingsTab::About, tr("关于", "About")),
                                 ]
                                 .into_iter()
                                 .map(|(tab, lbl)| {
@@ -3931,6 +5046,13 @@ impl Render for AllTermApp {
                                         )
                                 })),
                         )
+                        .child(
+                            div()
+                                .id("settings-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .pr(px(4.0))
                         // Tab 1: UI Design & Interaction Settings
                         .when(active_tab == SettingsTab::Appearance, |el| {
                             el.child(
@@ -4339,6 +5461,60 @@ impl Render for AllTermApp {
                                             .child(
                                                 div()
                                                     .text_color(theme::text_muted())
+                                                    .child(tr("启动时自动连接", "Auto-connect on Startup")),
+                                            )
+                                            .when(auto_profiles_list.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .py(px(4.0))
+                                                        .text_color(theme::text_muted())
+                                                        .child(tr("暂无已保存连接。", "No saved connections.")),
+                                                )
+                                            })
+                                            .children(auto_profiles_list.into_iter().map(|p| {
+                                                let pid_t = p.id.clone();
+                                                let is_auto = p.auto_connect;
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(theme::bg_base())
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(os_icon_badge(OsKind::detect(&p), 16.0))
+                                                            .child(p.name),
+                                                    )
+                                                    .child(setting_pill(
+                                                        &format!("set-auto-{pid_t}"),
+                                                        if is_auto {
+                                                            tr("已开启", "Enabled")
+                                                        } else {
+                                                            tr("关闭", "Off")
+                                                        },
+                                                        is_auto,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.toggle_auto_connect(&pid_t, cx);
+                                                        }),
+                                                    ))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt(px(6.0))
+                                            .border_t_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_color(theme::text_muted())
                                                     .child(format!("已信任 SSH 主机指纹 ({} 条)", hosts.len())),
                                             )
                                             .when(hosts.is_empty(), |el| {
@@ -4617,7 +5793,7 @@ impl Render for AllTermApp {
                             )
                         })
                         // Tab 4: GitHub Selective Updates & Standardized Storage Paths
-                        .when(active_tab == SettingsTab::Updates, |el| {
+                        .when(active_tab == SettingsTab::About, |el| {
                             let paths = &self.bridge.core.paths;
                             let root_str = paths.root_dir.display().to_string();
                             let logs_str = paths.logs_dir.display().to_string();
@@ -4759,20 +5935,79 @@ impl Render for AllTermApp {
                                     ),
                             )
                         }),
+                        ),
                 ))
             })
             .when(self.update_dialog_open, |el| {
                 el.child(render_update_dialog(self, cx))
             })
+            // New Connection Group Modal (Fixed 400x200)
+            .when(self.new_group_open, |el| {
+                el.child(modal_backdrop_sized(
+                    tr("新建连接分组", "New Connection Group"),
+                    400.0,
+                    Some(200.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.new_group_open = false;
+                        this.active_input = ActiveInputField::None;
+                        this.input_select_all = false;
+                        cx.notify();
+                    }),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(form_field(
+                            tr("分组名称", "Group Name"),
+                            &self.new_group_name,
+                            self.active_input == ActiveInputField::NewGroupName,
+                            cx.listener(|this, _, window, cx| {
+                                this.active_input = ActiveInputField::NewGroupName;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(setting_pill(
+                                    "grp-cancel",
+                                    tr("取消", "Cancel"),
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.new_group_open = false;
+                                        this.active_input = ActiveInputField::None;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(setting_pill(
+                                    "grp-create",
+                                    tr("创建分组", "Create Group"),
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.create_group(cx);
+                                    }),
+                                )),
+                        ),
+                ))
+            })
             .when_some(self.tunnels_session.clone(), |el, sid| {
-                el.child(modal_backdrop(
+                el.child(modal_backdrop_sized(
                     "SSH 端口转发（监听 127.0.0.1）",
+                    560.0,
+                    Some(440.0),
                     cx.listener(|this, _, _, cx| {
                         this.tunnels_session = None;
                         this.active_input = ActiveInputField::None;
                         cx.notify();
                     }),
                     div()
+                        .id("tunnels-modal-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
@@ -4980,6 +6215,9 @@ impl Render for AllTermApp {
                                 .flex_col()
                                 .gap(px(2.0))
                                 .text_size(px(ui_sm))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(ctx_menu_item(
                                     "ctx-open",
                                     Icon::Terminal,
@@ -5030,6 +6268,23 @@ impl Render for AllTermApp {
                                     }),
                                 ))
                                 .child(ctx_menu_item(
+                                    "ctx-auto-conn",
+                                    Icon::Activity,
+                                    if prof.auto_connect {
+                                        tr("取消启动自连", "Disable Auto-Connect")
+                                    } else {
+                                        tr("设为启动自连", "Auto-Connect on Startup")
+                                    },
+                                    theme::accent_mint(),
+                                    cx.listener({
+                                        let pid_ac = prof.id.clone();
+                                        move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            this.toggle_auto_connect(&pid_ac, cx);
+                                        }
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
                                     "ctx-dup",
                                     Icon::Copy,
                                     tr("复制连接", "Duplicate"),
@@ -5051,6 +6306,473 @@ impl Render for AllTermApp {
                                 )),
                         ),
                 )
+            })
+            // Pane `...` Dropdown Menu (matching reference screenshot 1, all Tabler Icons)
+            .when_some(self.pane_menu_open.clone(), |el, (tid, sid)| {
+                let pane_opt = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .and_then(|t| t.panes.iter().find(|p| p.session_id(cx) == sid))
+                    .cloned();
+                let pane_name = pane_opt.as_ref().map(|p| p.name(cx)).unwrap_or_default();
+                let pid_opt = pane_opt.as_ref().and_then(|p| p.profile_id(cx));
+                let prof_opt = pid_opt
+                    .as_deref()
+                    .and_then(|id| self.profiles.iter().find(|p| p.id == id).cloned());
+                let host_ip = prof_opt
+                    .as_ref()
+                    .map(|p| p.host.clone())
+                    .unwrap_or_default();
+                let copy_id_val = pid_opt.clone().unwrap_or_else(|| sid.clone());
+                let p_status = pane_opt
+                    .as_ref()
+                    .map(|p| p.status(cx))
+                    .unwrap_or(SessionStatus::Closed);
+                let p_err = pane_opt
+                    .as_ref()
+                    .and_then(|p| p.error_message(cx))
+                    .unwrap_or_default();
+                let log_body = format!(
+                    "会话名称: {pane_name}\n会话 ID: {sid}\n状态: {}\n主机: {host_ip}\n{}",
+                    p_status.label(),
+                    if p_err.is_empty() {
+                        "无错误记录".to_string()
+                    } else {
+                        format!("最近错误:\n{p_err}")
+                    }
+                );
+                let tid_close = tid.clone();
+                let sid_close = sid.clone();
+                let tid_left = tid.clone();
+                let tid_right = tid.clone();
+                let tid_other = tid.clone();
+                let sid_reconn = sid.clone();
+                let sid_rename = sid.clone();
+                let sid_sftp = sid.clone();
+                let name_rename = pane_name.clone();
+                let prof_dup = prof_opt.clone();
+                let prof_edit = prof_opt.clone();
+                let pid_loc = pid_opt.clone();
+                let zoomed = self.pane_zoomed;
+
+                el.child(
+                    div()
+                        .id("pane-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.pane_menu_open = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("pane-menu-card")
+                                .absolute()
+                                .top(px(74.0))
+                                .right(px(58.0))
+                                .w(px(210.0))
+                                .p(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .text_size(px(ui_sm))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(ctx_menu_item(
+                                    "pm-rename",
+                                    Icon::Edit,
+                                    tr("重命名标签...", "Rename Tab..."),
+                                    theme::text_primary(),
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.pane_menu_open = None;
+                                        this.rename_tab_modal =
+                                            Some((sid_rename.clone(), name_rename.clone()));
+                                        this.active_input = ActiveInputField::RenameTab;
+                                        this.input_select_all = true;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-dup",
+                                    Icon::CopyPlus,
+                                    tr("复制会话", "Duplicate Session"),
+                                    theme::text_primary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        if let Some(p) = prof_dup.clone() {
+                                            this.connect_profile(p, false, cx);
+                                        } else {
+                                            this.launch_session(
+                                                None,
+                                                OpenCredentials::default(),
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-sftp",
+                                    Icon::Folder,
+                                    tr("打开 SFTP", "Open SFTP"),
+                                    theme::text_primary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.section = ActiveSection::Files;
+                                        this.aux_open = false;
+                                        this.files_view.update(cx, |fv, fcx| {
+                                            fv.load_dir(sid_sftp.clone(), ".".into(), fcx);
+                                            fv.refresh_jobs(fcx);
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .when(!host_ip.is_empty(), |el| {
+                                    el.child(ctx_menu_item(
+                                        "pm-copy-ip",
+                                        Icon::Copy,
+                                        tr("复制 IP", "Copy IP"),
+                                        theme::text_primary(),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pane_menu_open = None;
+                                            this.copy_text_with_toast(
+                                                &host_ip,
+                                                tr("已复制主机地址", "Copied host address"),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                                .child(ctx_menu_item(
+                                    "pm-copy-id",
+                                    Icon::Copy,
+                                    tr("复制 ID", "Copy ID"),
+                                    theme::text_primary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.copy_text_with_toast(
+                                            &copy_id_val,
+                                            tr("已复制 ID", "Copied ID"),
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-reconn",
+                                    Icon::Refresh,
+                                    tr("重新连接", "Reconnect"),
+                                    theme::text_primary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.reconnect_pane(&sid_reconn, cx);
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-log",
+                                    Icon::FileText,
+                                    tr("连接日志", "Connection Log"),
+                                    theme::text_primary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.session_log_modal =
+                                            Some((pane_name.clone(), log_body.clone()));
+                                        cx.notify();
+                                    }),
+                                ))
+                                .when_some(prof_edit, |el, pe| {
+                                    el.child(ctx_menu_item(
+                                        "pm-edit",
+                                        Icon::Edit,
+                                        tr("编辑主机...", "Edit Host..."),
+                                        theme::text_primary(),
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.pane_menu_open = None;
+                                            let has_pw = this
+                                                .bridge
+                                                .core
+                                                .store
+                                                .inspect(|c| c.secrets.contains_key(&pe.id));
+                                            this.conn_form =
+                                                Some(ConnectionForm::from_profile(&pe, has_pw));
+                                            this.active_input = ActiveInputField::ConnName;
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .when_some(pid_loc, |el, pid| {
+                                    el.child(ctx_menu_item(
+                                        "pm-locate",
+                                        Icon::Target,
+                                        tr("在主机列表中定位", "Locate in Host List"),
+                                        theme::text_primary(),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pane_menu_open = None;
+                                            this.locate_profile_in_sidebar(&pid, cx);
+                                        }),
+                                    ))
+                                })
+                                .child(div().h(px(1.0)).my(px(3.0)).bg(theme::border_subtle()))
+                                .child(ctx_menu_item(
+                                    "pm-close",
+                                    Icon::Close,
+                                    tr("关闭", "Close"),
+                                    theme::text_primary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.close_pane(&tid_close, &sid_close, cx);
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-close-left",
+                                    Icon::Close,
+                                    tr("关闭左侧", "Close to the Left"),
+                                    theme::text_secondary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.close_tabs_left(&tid_left, cx);
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-close-right",
+                                    Icon::Close,
+                                    tr("关闭右侧", "Close to the Right"),
+                                    theme::text_secondary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.close_tabs_right(&tid_right, cx);
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-close-other",
+                                    Icon::Close,
+                                    tr("关闭其他", "Close Others"),
+                                    theme::text_secondary(),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.close_other_tabs(&tid_other, cx);
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "pm-close-all",
+                                    Icon::Trash,
+                                    tr("关闭全部", "Close All"),
+                                    theme::status_crit(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.close_all_tabs(cx);
+                                    }),
+                                ))
+                                .child(div().h(px(1.0)).my(px(3.0)).bg(theme::border_subtle()))
+                                .child(ctx_menu_item(
+                                    "pm-zoom",
+                                    if zoomed {
+                                        Icon::Minimize
+                                    } else {
+                                        Icon::Maximize
+                                    },
+                                    if zoomed {
+                                        tr("还原视图", "Restore Pane")
+                                    } else {
+                                        tr("放大", "Zoom Pane")
+                                    },
+                                    theme::accent_mint(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pane_menu_open = None;
+                                        this.pane_zoomed = !this.pane_zoomed;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+            })
+            // Unified Host-Key Fingerprint Confirm Modal (Fixed 480x270)
+            .when_some(self.confirm_prompt.as_ref(), |el, cp| {
+                el.child(modal_backdrop_sized(
+                    &cp.title,
+                    480.0,
+                    Some(270.0),
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(mut c) = this.confirm_prompt.take() {
+                            if let Some(tx) = c.reply.take() {
+                                let _ = tx.send(false);
+                            }
+                        }
+                        cx.notify();
+                    }),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .text_size(px(ui_sm))
+                                        .text_color(theme::status_warn())
+                                        .child(icon(Icon::Shield, 16.0, theme::status_warn()))
+                                        .child(tr("请核对以下服务器主机指纹：", "Please verify the server host fingerprint:")),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme::bg_base())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .text_size(px(12.0))
+                                        .text_color(theme::text_primary())
+                                        .child(cp.message.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("confirm-cancel")
+                                        .h(px(32.0))
+                                        .px(px(14.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme::bg_base())
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(ui_sm))
+                                        .text_color(theme::text_secondary())
+                                        .child(tr("取消", "Cancel"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(mut c) = this.confirm_prompt.take() {
+                                                    if let Some(tx) = c.reply.take() {
+                                                        let _ = tx.send(false);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-accept")
+                                        .h(px(32.0))
+                                        .px(px(14.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme::accent_mint())
+                                        .hover(|s| s.opacity(0.9))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_size(px(ui_sm))
+                                        .text_color(theme::bg_base())
+                                        .child(tr("信任并连接", "Trust & Connect"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(mut c) = this.confirm_prompt.take() {
+                                                    if let Some(tx) = c.reply.take() {
+                                                        let _ = tx.send(true);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                ),
+                        ),
+                ))
+            })
+            // Rename Tab Modal (Fixed 420x200)
+            .when_some(self.rename_tab_modal.as_ref(), |el, (_, cur_name)| {
+                el.child(modal_backdrop_sized(
+                    tr("重命名标签", "Rename Tab"),
+                    420.0,
+                    Some(200.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.rename_tab_modal = None;
+                        this.active_input = ActiveInputField::None;
+                        cx.notify();
+                    }),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(form_field(
+                            tr("新标签名称", "New Tab Name"),
+                            cur_name,
+                            self.active_input == ActiveInputField::RenameTab,
+                            cx.listener(|this, _, window, cx| {
+                                this.active_input = ActiveInputField::RenameTab;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(setting_pill(
+                                    "rename-tab-save",
+                                    tr("保存", "Save"),
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_rename_tab(cx);
+                                    }),
+                                )),
+                        ),
+                ))
+            })
+            // Session Connection Log Modal (Fixed 520x360)
+            .when_some(self.session_log_modal.clone(), |el, (title, body)| {
+                el.child(modal_backdrop_sized(
+                    &format!("连接日志 · {title}"),
+                    520.0,
+                    Some(360.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.session_log_modal = None;
+                        cx.notify();
+                    }),
+                    div()
+                        .id("session-log-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(theme::bg_base())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .text_size(px(12.0))
+                        .text_color(theme::text_primary())
+                        .child(body),
+                ))
             })
             // Auto-Dismiss Toast Notification
             .when_some(self.toast_message.clone(), |el, msg| {

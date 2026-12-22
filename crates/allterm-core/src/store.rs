@@ -59,6 +59,10 @@ pub struct Profile {
     pub key_path: String,
     #[serde(default)]
     pub jump_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_connect: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os_icon: String,
 }
 fn is_false(value: &bool) -> bool { !*value }
 fn default_group() -> String {
@@ -222,13 +226,38 @@ pub struct Preferences {
     pub ui_density: String,
     pub ui_language: String,
     pub ui_font_size: u8,
+    pub file_font_size: u8,
     pub terminal_font_size: u8,
+    pub terminal_font_family: String,
+    pub terminal_cursor_style: String,
+    pub copy_on_select: bool,
+    pub right_click_paste: bool,
+    pub notify_on_disconnect: bool,
+    pub show_local_shells_group: bool,
+    pub light_bg_image: String,
+    pub light_bg_opacity: u8,
+    pub dark_bg_image: String,
+    pub dark_bg_opacity: u8,
     pub sidebar_width: u16,
     pub sidebar_collapsed: bool,
     pub single_click_connect: bool,
     pub show_rail_labels: bool,
     pub aux_panel_position: String,
     pub transfer_concurrency: u8,
+    pub sftp_conflict_policy: String,
+    pub sftp_default_local_dir: String,
+    pub sftp_double_click_action: String,
+    pub sftp_show_hidden: bool,
+    pub sftp_show_queue: bool,
+    pub sftp_bookmarks: Vec<String>,
+    pub local_bookmarks: Vec<String>,
+    pub remote_bookmarks: HashMap<String, Vec<String>>,
+    pub keyword_highlight_enabled: bool,
+    pub disabled_highlight_rules: Vec<String>,
+    pub confirm_close_active: bool,
+    pub app_lock_mins: u16,
+    pub proxy_url: String,
+    pub ssh_keepalive_secs: u16,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -242,24 +271,55 @@ impl Default for Preferences {
             ui_density: "standard".into(),
             ui_language: "zh".into(),
             ui_font_size: 13,
+            file_font_size: 13,
             terminal_font_size: 14,
+            terminal_font_family: "Consolas".into(),
+            terminal_cursor_style: "bar".into(),
+            copy_on_select: false,
+            right_click_paste: false,
+            notify_on_disconnect: true,
+            show_local_shells_group: true,
+            light_bg_image: String::new(),
+            light_bg_opacity: 15,
+            dark_bg_image: String::new(),
+            dark_bg_opacity: 15,
             sidebar_width: 260,
             sidebar_collapsed: false,
             single_click_connect: false,
             show_rail_labels: false,
             aux_panel_position: "right".into(),
             transfer_concurrency: 4,
+            sftp_conflict_policy: "overwrite".into(),
+            sftp_default_local_dir: String::new(),
+            sftp_double_click_action: "transfer".into(),
+            sftp_show_hidden: true,
+            sftp_show_queue: true,
+            sftp_bookmarks: vec!["/".into(), ".".into()],
+            local_bookmarks: Vec::new(),
+            remote_bookmarks: HashMap::new(),
+            keyword_highlight_enabled: true,
+            disabled_highlight_rules: Vec::new(),
+            confirm_close_active: true,
+            app_lock_mins: 0,
+            proxy_url: String::new(),
+            ssh_keepalive_secs: 30,
         }
     }
 }
 impl Preferences {
     pub fn validate(self) -> Result<Self> {
         crate::desktop::validate_viewer_path(&self.vnc_viewer_path)?;
-        if !["powershell", "pwsh", "cmd"].contains(&self.shell.as_str())
-            || self.scrollback < 100
-            || self.scrollback > 50000
-        {
+        if self.shell.trim().is_empty() || self.scrollback < 100 || self.scrollback > 50000 {
             return Err("终端设置无效".into());
+        }
+        if !["bar", "block", "underline"].contains(&self.terminal_cursor_style.as_str()) {
+            return Err("终端光标样式设置无效".into());
+        }
+        if !["overwrite", "skip", "ask"].contains(&self.sftp_conflict_policy.as_str()) {
+            return Err("SFTP 冲突策略无效".into());
+        }
+        if !["transfer", "edit"].contains(&self.sftp_double_click_action.as_str()) {
+            return Err("SFTP 双击行为无效".into());
         }
         if !["dark", "midnight", "slate", "flat-dark", "light"].contains(&self.ui_theme.as_str()) {
             return Err("界面主题设置无效".into());
@@ -273,8 +333,11 @@ impl Preferences {
         if !["zh", "en"].contains(&self.ui_language.as_str()) {
             return Err("界面语言设置无效".into());
         }
-        if !(12..=16).contains(&self.ui_font_size) {
-            return Err("界面字号需在 12-16 px 之间".into());
+        if !(11..=18).contains(&self.ui_font_size) {
+            return Err("界面字号需在 11-18 px 之间".into());
+        }
+        if !(11..=20).contains(&self.file_font_size) {
+            return Err("文件目录字号需在 11-20 px 之间".into());
         }
         if !(11..=24).contains(&self.terminal_font_size) {
             return Err("终端字号需在 11-24 px 之间".into());
@@ -300,6 +363,8 @@ pub struct Config {
     pub restore_epoch: u64,
     #[serde(default)]
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub groups: Vec<String>,
     #[serde(default)]
     pub hosts: HashMap<String, String>,
     #[serde(default)]
@@ -383,7 +448,79 @@ impl Store {
             Ok(())
         })
     }
+    pub fn add_group(&self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("分组名称不能为空".into());
+        }
+        if trimmed.len() > 64 {
+            return Err("分组名称不能超过 64 个字符".into());
+        }
+        self.update(|c| {
+            if c.groups.iter().any(|g| g == trimmed) {
+                return Err("分组已存在".into());
+            }
+            c.groups.push(trimmed.to_string());
+            Ok(())
+        })
+    }
+    pub fn delete_group(&self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        self.update(|c| {
+            c.groups.retain(|g| g != trimmed);
+            for p in &mut c.profiles {
+                if p.group == trimmed {
+                    p.group = default_group();
+                }
+            }
+            Ok(())
+        })
+    }
+    /// Move `dragged_id` to `target_group` and reposition it directly before `target_id`
+    /// (or at the end of `target_group` when `target_id` is `None`).
+    pub fn reorder_profile(
+        &self,
+        dragged_id: &str,
+        target_id: Option<&str>,
+        target_group: &str,
+    ) -> Result<()> {
+        if target_id == Some(dragged_id) {
+            return Ok(());
+        }
+        let next_group = if target_group.trim().is_empty() {
+            default_group()
+        } else {
+            target_group.trim().to_string()
+        };
+        self.update(|c| {
+            let Some(pos) = c.profiles.iter().position(|p| p.id == dragged_id) else {
+                return Err("未找到要移动的连接".into());
+            };
+            let mut moved = c.profiles.remove(pos);
+            moved.group = next_group.clone();
+            if !c.groups.iter().any(|g| g == &next_group) && next_group != default_group() {
+                c.groups.push(next_group);
+            }
+            if let Some(tid) = target_id {
+                if let Some(tpos) = c.profiles.iter().position(|p| p.id == tid) {
+                    c.profiles.insert(tpos, moved);
+                } else {
+                    c.profiles.push(moved);
+                }
+            } else {
+                c.profiles.push(moved);
+            }
+            Ok(())
+        })
+    }
     pub fn restore(&self, profiles: Vec<Profile>) -> Result<()> {
+        self.restore_with_secrets(profiles, HashMap::new())
+    }
+    pub fn restore_with_secrets(
+        &self,
+        profiles: Vec<Profile>,
+        plaintext_secrets: HashMap<String, String>,
+    ) -> Result<()> {
         let mut guard = self.config.lock().unwrap();
         write_atomic(
             &self.path.with_file_name("connections.before-webdav.json"),
@@ -393,6 +530,13 @@ impl Store {
         next.schema_version = 2;
         next.profiles = profiles;
         next.secrets.clear();
+        for (id, pw) in plaintext_secrets {
+            if !pw.is_empty() && next.profiles.iter().any(|p| p.id == id) {
+                if let Ok(enc) = encrypt(&pw) {
+                    next.secrets.insert(id, enc);
+                }
+            }
+        }
         // Pending logins must not undo an explicit restore, even when targets are identical.
         next.restore_epoch = next.restore_epoch.wrapping_add(1);
         write_atomic(
@@ -498,6 +642,14 @@ pub struct Snapshot {
     pub format: String,
     pub version: u32,
     pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub secrets: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sftp_bookmarks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_bookmarks: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub remote_bookmarks: HashMap<String, Vec<String>>,
 }
 impl Snapshot {
     pub fn new(profiles: Vec<Profile>) -> Self {
@@ -513,6 +665,10 @@ impl Snapshot {
                 1
             },
             profiles,
+            secrets: HashMap::new(),
+            sftp_bookmarks: Vec::new(),
+            local_bookmarks: Vec::new(),
+            remote_bookmarks: HashMap::new(),
         }
     }
     pub fn validate(self) -> Result<Vec<Profile>> {
@@ -772,6 +928,8 @@ mod tests {
             group: "默认分组".into(),
             key_path: String::new(),
             jump_id: String::new(),
+            auto_connect: false,
+            os_icon: String::new(),
         };
         assert!(p.protocol.password());
         assert!(p.protocol.ftp());
@@ -827,5 +985,89 @@ mod tests {
         let mut bad_lang = Preferences::default();
         bad_lang.ui_language = "fr".into();
         assert!(bad_lang.validate().is_err());
+    }
+
+    #[test]
+    fn groups_crud_and_profile_metadata_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().join("connections.json")).unwrap();
+        assert!(store.add_group("  ").is_err());
+        store.add_group("生产环境").unwrap();
+        assert!(store.add_group("生产环境").is_err());
+        let p = Profile {
+            id: "g1".into(),
+            name: "Ubuntu Prod".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "ubuntu".into(),
+            protocol: Protocol::Ssh,
+            serial: None,
+            ca_path: String::new(),
+            keyboard_interactive: false,
+            ssh_agent: false,
+            group: "生产环境".into(),
+            key_path: String::new(),
+            jump_id: String::new(),
+            auto_connect: true,
+            os_icon: "ubuntu".into(),
+        };
+        store
+            .update(|c| {
+                c.profiles.push(p.clone());
+                Ok(())
+            })
+            .unwrap();
+        let reloaded = Store::load(dir.path().join("connections.json")).unwrap();
+        let cfg = reloaded.read();
+        assert_eq!(cfg.groups, vec!["生产环境".to_string()]);
+        assert!(cfg.profiles[0].auto_connect);
+        assert_eq!(cfg.profiles[0].os_icon, "ubuntu");
+
+        reloaded.delete_group("生产环境").unwrap();
+        let after = reloaded.read();
+        assert!(after.groups.is_empty());
+        assert_eq!(after.profiles[0].group, "默认分组");
+    }
+
+    #[test]
+    fn reorder_and_move_profile_across_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().join("connections.json")).unwrap();
+        let make = |id: &str, name: &str, group: &str| Profile {
+            id: id.into(),
+            name: name.into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            protocol: Protocol::Ssh,
+            serial: None,
+            ca_path: String::new(),
+            keyboard_interactive: false,
+            ssh_agent: false,
+            group: group.into(),
+            key_path: String::new(),
+            jump_id: String::new(),
+            auto_connect: false,
+            os_icon: String::new(),
+        };
+        store
+            .update(|c| {
+                c.profiles = vec![
+                    make("a", "Alpha", "G1"),
+                    make("b", "Beta", "G1"),
+                    make("c", "Gamma", "G2"),
+                ];
+                Ok(())
+            })
+            .unwrap();
+        store.reorder_profile("c", Some("a"), "G1").unwrap();
+        let ids: Vec<String> = store.read().profiles.into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec!["c", "a", "b"]);
+        assert_eq!(store.read().profiles[0].group, "G1");
+        store.reorder_profile("a", None, "G3").unwrap();
+        let after = store.read();
+        assert_eq!(after.profiles.last().unwrap().id, "a");
+        assert_eq!(after.profiles.last().unwrap().group, "G3");
+        assert!(after.groups.iter().any(|g| g == "G3"));
     }
 }

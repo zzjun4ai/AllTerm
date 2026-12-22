@@ -69,6 +69,10 @@ pub struct Info {
     pub skipped: u64,
     pub error: String,
     pub created: u64,
+    #[serde(default)]
+    pub local_path: String,
+    #[serde(default)]
+    pub remote_path: String,
 }
 struct Job {
     info: Info,
@@ -87,6 +91,7 @@ pub struct Transfers {
     pending: Mutex<VecDeque<Task>>,
     working: AtomicBool,
     concurrency: AtomicUsize,
+    conflict_policy: Mutex<String>,
 }
 impl Default for Transfers {
     fn default() -> Self {
@@ -95,6 +100,7 @@ impl Default for Transfers {
             pending: Mutex::new(VecDeque::new()),
             working: AtomicBool::new(false),
             concurrency: AtomicUsize::new(4),
+            conflict_policy: Mutex::new("overwrite".into()),
         }
     }
 }
@@ -104,6 +110,14 @@ impl Transfers {
     }
     pub fn concurrency(&self) -> usize {
         self.concurrency.load(Ordering::Relaxed).clamp(1, 8)
+    }
+    pub fn set_conflict_policy(&self, policy: &str) {
+        if ["overwrite", "skip", "ask"].contains(&policy) {
+            *self.conflict_policy.lock().unwrap() = policy.to_string();
+        }
+    }
+    pub fn conflict_policy(&self) -> String {
+        self.conflict_policy.lock().unwrap().clone()
     }
 }
 fn active(status: &str) -> bool {
@@ -232,6 +246,8 @@ impl Transfers {
         } else {
             self.concurrency() as u8
         };
+        let first_local_path = roots[0].0.display().to_string();
+        let first_remote_path = roots[0].1.clone();
         let info = Info {
             id: id.clone(),
             session_id: session_id.into(),
@@ -251,6 +267,8 @@ impl Transfers {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64,
+            local_path: first_local_path,
+            remote_path: first_remote_path,
         };
         let (cancel, rx) = watch::channel(false);
         {
@@ -474,7 +492,8 @@ fn valid_component(name: &str, windows: bool) -> Result<()> {
 fn safe_parent(path: &Path, root: &Path) -> Result<PathBuf> {
     let parent = std::fs::canonicalize(path.parent().ok_or("下载目标无父目录")?)
         .map_err(|e| e.to_string())?;
-    if !parent.starts_with(root) {
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if !parent.starts_with(&root_canon) {
         return Err("下载路径通过链接指向所选目录之外，已停止".into());
     }
     Ok(parent)
@@ -615,35 +634,70 @@ async fn walk(
                         stack.push(Frame::RemoteDir(rows, local, remote));
                     }
                     service.update(id, &entry, |j| j.directories += 1);
-                } else if max_workers <= 1 {
-                    service.update(id, &entry, |j| {
-                        j.current = remote.clone();
-                        j.done = 0;
-                        j.total = 0;
-                    });
-                    let mut prev_done = 0_u64;
-                    files::copy_file(
-                        entry.clone(),
-                        &local,
-                        &remote,
-                        upload,
-                        control,
-                        |done, total| {
-                            let delta = done.saturating_sub(prev_done);
-                            prev_done = done;
-                            let cum = aggregate_done.fetch_add(delta, Ordering::Relaxed) + delta;
-                            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
-                            let speed = (cum as f64 / elapsed) as u64;
-                            service.update(id, &entry, |j| {
-                                j.done = done;
-                                j.total = total;
-                                j.speed_bps = speed;
-                            })
-                        },
-                    )
-                    .await?;
-                    service.update(id, &entry, |j| j.completed += 1);
                 } else {
+                    let policy = service.conflict_policy();
+                    if policy != "overwrite" {
+                        let exists = if upload {
+                            control
+                                .metadata(&entry, sftp.try_exists(remote.clone()))
+                                .await
+                                .unwrap_or(false)
+                        } else {
+                            local.exists()
+                        };
+                        if exists {
+                            if policy == "skip" {
+                                service.update(id, &entry, |j| j.skipped += 1);
+                                continue;
+                            } else if policy == "ask" {
+                                let target_desc = if upload {
+                                    remote.clone()
+                                } else {
+                                    local.display().to_string()
+                                };
+                                let ok = crate::confirm(
+                                    "目标文件已存在",
+                                    &format!(
+                                        "目标文件已存在：\n{target_desc}\n\n是否覆盖？（取消将跳过此文件）"
+                                    ),
+                                )
+                                .await;
+                                if !ok {
+                                    service.update(id, &entry, |j| j.skipped += 1);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if max_workers <= 1 {
+                        service.update(id, &entry, |j| {
+                            j.current = remote.clone();
+                            j.done = 0;
+                            j.total = 0;
+                        });
+                        let mut prev_done = 0_u64;
+                        files::copy_file(
+                            entry.clone(),
+                            &local,
+                            &remote,
+                            upload,
+                            control,
+                            |done, total| {
+                                let delta = done.saturating_sub(prev_done);
+                                prev_done = done;
+                                let cum = aggregate_done.fetch_add(delta, Ordering::Relaxed) + delta;
+                                let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+                                let speed = (cum as f64 / elapsed) as u64;
+                                service.update(id, &entry, |j| {
+                                    j.done = done;
+                                    j.total = total;
+                                    j.speed_bps = speed;
+                                })
+                            },
+                        )
+                        .await?;
+                        service.update(id, &entry, |j| j.completed += 1);
+                    } else {
                     while join_set.len() >= max_workers {
                         if let Some(res) = join_set.join_next().await {
                             match res {
@@ -669,6 +723,7 @@ async fn walk(
                     svc.update(&job_id, &ent, |j| {
                         j.current = r_path.clone();
                     });
+                    let _ = r_path;
                     join_set.spawn(async move {
                         let mut prev_done = 0_u64;
                         files::copy_file(
@@ -695,6 +750,7 @@ async fn walk(
                         svc.update(&job_id, &ent, |j| j.completed += 1);
                         Ok(())
                     });
+                    }
                 }
             }
         }
@@ -742,6 +798,8 @@ mod tests {
                 skipped: 0,
                 error: String::new(),
                 created: id as u64,
+                local_path: String::new(),
+                remote_path: String::new(),
             };
             service.jobs.lock().unwrap().insert(
                 info.id.clone(),
@@ -839,5 +897,23 @@ mod tests {
             assert!(valid_component(name, true).is_err());
         }
         assert!(valid_component("中文.txt", true).is_ok());
+    }
+    #[test]
+    fn safe_parent_accepts_non_canonical_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_root = dir.path().to_path_buf();
+        let child = raw_root.join("test.bin");
+        assert!(safe_parent(&child, &raw_root).is_ok());
+    }
+    #[test]
+    fn conflict_policy_defaults_and_validates() {
+        let svc = Transfers::default();
+        assert_eq!(svc.conflict_policy(), "overwrite");
+        svc.set_conflict_policy("ask");
+        assert_eq!(svc.conflict_policy(), "ask");
+        svc.set_conflict_policy("skip");
+        assert_eq!(svc.conflict_policy(), "skip");
+        svc.set_conflict_policy("invalid");
+        assert_eq!(svc.conflict_policy(), "skip");
     }
 }

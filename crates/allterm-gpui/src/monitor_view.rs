@@ -1493,6 +1493,19 @@ fn render_scripts_panel(
     sample: &ServerSample,
     cx: &mut Context<MonitorView>,
 ) -> impl IntoElement {
+    let gpu_vram_pcts: BTreeMap<u32, f64> = sample
+        .gpu
+        .devices
+        .iter()
+        .map(|g| (g.index, g.vram_percent().unwrap_or(0.0)))
+        .collect();
+    let recommended_gpus: Vec<u32> = sample
+        .gpu
+        .devices
+        .iter()
+        .filter(|g| g.vram_percent().unwrap_or(0.0) < 50.0)
+        .map(|g| g.index)
+        .collect();
     let gpu_indices: Vec<u32> = sample.gpu.devices.iter().map(|g| g.index).filter(|i| *i < 32).collect();
     let cur_gpu = view.workload_gpu_indices.iter().next().copied().unwrap_or(0);
     let cur_mem = view.workload_mem_mib;
@@ -1546,6 +1559,44 @@ fn render_scripts_panel(
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child({
+                            let sid_susp = sid_status.clone();
+                            div()
+                                .id("wk-suspend-all")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(rgb_alpha(0xe4c384, 0.16))
+                                .hover(|s| s.bg(rgb_alpha(0xe4c384, 0.28)))
+                                .cursor_pointer()
+                                .text_color(theme::status_warn())
+                                .child("挂起全部")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_workload(sid_susp.clone(), WorkloadKind::SuspendAll, cx);
+                                    }),
+                                )
+                        })
+                        .child({
+                            let sid_res = sid_status.clone();
+                            div()
+                                .id("wk-resume-all")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(theme::accent_subtle())
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .cursor_pointer()
+                                .text_color(theme::status_ok())
+                                .child("恢复全部")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_workload(sid_res.clone(), WorkloadKind::ResumeAll, cx);
+                                    }),
+                                )
+                        })
                         .child(
                             div()
                                 .id("wk-check-status")
@@ -1595,7 +1646,7 @@ fn render_scripts_panel(
                 .p(px(10.0))
                 .rounded(px(6.0))
                 .bg(theme::bg_base())
-                // GPU Index
+                // GPU index selector with color-coded VRAM usage & occupancy suggestion
                 .child(
                     div()
                         .flex()
@@ -1605,15 +1656,73 @@ fn render_scripts_panel(
                         .child(div().text_color(theme::text_muted()).child("GPU 卡号（可多选）:"))
                         .children(gpu_indices.into_iter().map(|idx| {
                             let active = view.workload_gpu_indices.contains(&idx);
-                            script_pill(&format!("wk-gpu-{idx}"), &format!("GPU {idx}"), active)
+                            let pct = gpu_vram_pcts.get(&idx).copied().unwrap_or(0.0);
+                            let dot_color = if pct < 50.0 {
+                                theme::status_ok()
+                            } else if pct < 80.0 {
+                                theme::status_warn()
+                            } else {
+                                theme::status_crit()
+                            };
+                            div()
+                                .id(SharedString::from(format!("wk-gpu-{idx}")))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .bg(if active { theme::accent_subtle() } else { theme::bg_base() })
+                                .border_1()
+                                .border_color(if active { theme::accent_mint() } else { dot_color })
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .text_size(px(11.0))
+                                .text_color(if active { theme::text_primary() } else { dot_color })
+                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+                                .child(format!("GPU {idx} ({pct:.0}%)"))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        if !this.workload_gpu_indices.remove(&idx) { this.workload_gpu_indices.insert(idx); }
+                                        if !this.workload_gpu_indices.remove(&idx) {
+                                            this.workload_gpu_indices.insert(idx);
+                                        }
                                         cx.notify();
                                     }),
                                 )
-                        })),
+                        }))
+                        .when(!recommended_gpus.is_empty(), |el| {
+                            let rec_label = recommended_gpus
+                                .iter()
+                                .map(|i| format!("#{i}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let rec_set = recommended_gpus.clone();
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme::status_ok())
+                                    .child(format!("建议占用: {rec_label} (<50% 显存)")),
+                            )
+                            .child(
+                                script_pill("wk-gpu-pick-free", tr("选推荐卡", "Pick Free"), false)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.workload_gpu_indices = rec_set.iter().copied().collect();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                        })
+                        .when(recommended_gpus.is_empty() && !gpu_vram_pcts.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme::status_warn())
+                                    .child(tr("当前无低占用卡 (显存均 ≥50%)", "No low-VRAM GPUs (<50%)")),
+                            )
+                        }),
                 )
                 // Memory MiB
                 .child(
@@ -1907,7 +2016,7 @@ pub fn render_compact_monitor_panel(
     _window: &mut Window,
     cx: &mut Context<MonitorView>,
 ) -> impl IntoElement {
-    let ui_fs = theme::ui_font_px();
+    let _ui_fs = theme::ui_font_px();
     let ui_sm = theme::ui_font_sm_px();
     let conn_label = active_target
         .as_ref()
@@ -1928,11 +2037,29 @@ pub fn render_compact_monitor_panel(
     let cur_mem = view.workload_mem_mib;
     let cur_dur = view.workload_duration_secs;
     let cur_cpu = view.workload_cpu_workers;
-    let idle_flags: BTreeMap<u32, bool> = sample
+    let gpu_vram_pcts: BTreeMap<u32, f64> = sample
         .as_ref()
-        .map(|s| s.gpu.devices.iter().map(|g| (g.index, g.is_idle())).collect())
+        .map(|s| {
+            s.gpu
+                .devices
+                .iter()
+                .map(|g| (g.index, g.vram_percent().unwrap_or(0.0)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let recommended_gpus: Vec<u32> = sample
+        .as_ref()
+        .map(|s| {
+            s.gpu
+                .devices
+                .iter()
+                .filter(|g| g.vram_percent().unwrap_or(0.0) < 50.0)
+                .map(|g| g.index)
+                .collect()
+        })
         .unwrap_or_default();
 
+    let _ = (pinned, on_toggle_pin);
     div()
         .id("compact-monitor-panel")
         .flex()
@@ -1942,7 +2069,7 @@ pub fn render_compact_monitor_panel(
         .p(px(theme::pad_md()))
         .gap(px(10.0))
         .overflow_y_scroll()
-        // Header: Resource · ConnectionName + Pin + Refresh + Expand
+        // Compact Action Strip (single unified header lives in right drawer switcher)
         .child(
             div()
                 .flex()
@@ -1951,59 +2078,16 @@ pub fn render_compact_monitor_panel(
                 .gap(px(6.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w_0()
-                        .child(icon(Icon::Activity, 15.0, theme::accent_mint()))
-                        .child(
-                            div()
-                                .text_size(px(ui_fs))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
-                                .truncate()
-                                .child(format!("{} · {conn_label}", tr("资源", "Monitor"))),
-                        ),
+                        .text_size(px(ui_sm))
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(conn_label),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .when(pinned || active_target.is_some(), |el| el.child(
-                            div()
-                                .id("cmon-pin")
-                                .h(px(24.0))
-                                .px(px(6.0))
-                                .rounded(px(5.0))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .bg(if pinned {
-                                    theme::accent_subtle()
-                                } else {
-                                    theme::bg_elevated()
-                                })
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .tooltip(tip(if pinned {
-                                    "取消固定，恢复跟随当前会话"
-                                } else {
-                                    "固定当前服务器资源视图"
-                                }))
-                                .child(icon(
-                                    Icon::Pin,
-                                    12.0,
-                                    if pinned {
-                                        theme::accent_mint()
-                                    } else {
-                                        theme::text_muted()
-                                    },
-                                ))
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    on_toggle_pin(w, cx);
-                                }),
-                        ))
                         .when_some(pid_opt.clone().zip(sid_opt.clone()), |el, (pid, sid)| {
                             el.child(
                                 div()
@@ -2350,21 +2434,56 @@ pub fn render_compact_monitor_panel(
                                 .gap(px(4.0))
                                 .child(div().text_color(theme::text_muted()).child("GPU（可多选）:"))
                                 .children(gpu_indices.into_iter().map(|idx| {
-                                    let is_idle = idle_flags.get(&idx).copied().unwrap_or(false);
-                                    let lbl = if is_idle {
-                                        format!("#{idx} 空")
+                                    let active = view.workload_gpu_indices.contains(&idx);
+                                    let pct = gpu_vram_pcts.get(&idx).copied().unwrap_or(0.0);
+                                    let dot_color = if pct < 50.0 {
+                                        theme::status_ok()
+                                    } else if pct < 80.0 {
+                                        theme::status_warn()
                                     } else {
-                                        format!("#{idx}")
+                                        theme::status_crit()
                                     };
-                                    script_pill(&format!("qgpu-{idx}"), &lbl, view.workload_gpu_indices.contains(&idx))
+                                    div()
+                                        .id(SharedString::from(format!("qgpu-{idx}")))
+                                        .px(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .bg(if active { theme::accent_subtle() } else { theme::bg_base() })
+                                        .border_1()
+                                        .border_color(if active { theme::accent_mint() } else { dot_color })
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .text_size(px(11.0))
+                                        .text_color(if active { theme::text_primary() } else { dot_color })
+                                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                                        .child(format!("#{idx} ({pct:.0}%)"))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
-                                                if !this.workload_gpu_indices.remove(&idx) { this.workload_gpu_indices.insert(idx); }
+                                                if !this.workload_gpu_indices.remove(&idx) {
+                                                    this.workload_gpu_indices.insert(idx);
+                                                }
                                                 cx.notify();
                                             }),
                                         )
-                                })),
+                                }))
+                                .when(!recommended_gpus.is_empty(), |el| {
+                                    let rec_set = recommended_gpus.clone();
+                                    el.child(
+                                        script_pill("qgpu-pick-free", tr("选推荐", "Free"), false)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.workload_gpu_indices =
+                                                        rec_set.iter().copied().collect();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                }),
                         )
                     },
                 )
@@ -2524,15 +2643,72 @@ pub fn render_compact_monitor_panel(
                                 .child(tr("状态", "Status"))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.run_workload(
-                                            sid_status.clone(),
-                                            WorkloadKind::CheckStatus,
-                                            cx,
-                                        );
+                                    cx.listener({
+                                        let sid_st = sid_status.clone();
+                                        move |this, _, _, cx| {
+                                            this.run_workload(
+                                                sid_st.clone(),
+                                                WorkloadKind::CheckStatus,
+                                                cx,
+                                            );
+                                        }
                                     }),
                                 ),
                         )
+                        .child({
+                            let sid_susp = sid_status.clone();
+                            div()
+                                .id("cmon-suspend-all")
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(rgb_alpha(0xe4c384, 0.16))
+                                .hover(|s| s.bg(rgb_alpha(0xe4c384, 0.28)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::status_warn())
+                                .tooltip(tip(tr("挂起所有占用脚本 (SIGSTOP 保留显存/内存)", "Suspend all workload scripts")))
+                                .child(tr("挂起", "Pause"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_workload(
+                                            sid_susp.clone(),
+                                            WorkloadKind::SuspendAll,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                        })
+                        .child({
+                            let sid_res = sid_status.clone();
+                            div()
+                                .id("cmon-resume-all")
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(theme::accent_subtle())
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::status_ok())
+                                .tooltip(tip(tr("恢复已挂起的占用脚本 (SIGCONT)", "Resume suspended workload scripts")))
+                                .child(tr("恢复", "Resume"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_workload(
+                                            sid_res.clone(),
+                                            WorkloadKind::ResumeAll,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                        })
                         .child(
                             div()
                                 .id("cmon-stop-all")

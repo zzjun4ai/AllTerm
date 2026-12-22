@@ -3,6 +3,7 @@ pub mod authentication;
 pub mod desktop;
 pub mod files;
 pub mod ftp;
+pub mod local_shells;
 pub mod monitor;
 pub mod paths;
 pub mod remote;
@@ -117,7 +118,25 @@ mod data_dir_tests {
     }
 }
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::OnceLock;
+
+pub type ConfirmHandler = Arc<
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync,
+>;
+
+static CONFIRM_HANDLER: OnceLock<ConfirmHandler> = OnceLock::new();
+
+/// Register a custom GUI confirmation handler (e.g. unified GPUI host-key fingerprint modal).
+pub fn set_confirm_handler(handler: ConfirmHandler) {
+    let _ = CONFIRM_HANDLER.set(handler);
+}
+
 pub async fn confirm(title: &str, text: &str) -> bool {
+    if let Some(handler) = CONFIRM_HANDLER.get() {
+        return handler(title.to_string(), text.to_string()).await;
+    }
     matches!(
         rfd::AsyncMessageDialog::new()
             .set_title(title)

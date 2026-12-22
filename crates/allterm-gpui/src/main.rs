@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod assets;
 mod bridge;
 mod clipboard;
 mod files_view;
@@ -9,10 +10,12 @@ mod icons;
 mod monitor_view;
 mod rdp;
 mod terminal;
+mod terminal_links;
 mod theme;
 mod tooltip;
 mod ui;
 mod vnc;
+mod winscp_view;
 
 use allterm_core::window_state::WindowState;
 use app::AllTermApp;
@@ -34,7 +37,9 @@ fn main() {
 
     let saved_window = WindowState::load(&bridge.core.paths.window_state_file());
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(assets::AllTermAssets)
+        .run(move |cx: &mut App| {
         let win_size = size(px(saved_window.width), px(saved_window.height));
         let bounds = match (saved_window.x, saved_window.y) {
             (Some(x), Some(y)) => Bounds::new(point(px(x), px(y)), win_size),

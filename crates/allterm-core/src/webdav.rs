@@ -363,6 +363,25 @@ impl Dav {
         action: &str,
         e2ee_passphrase: Option<&str>,
     ) -> Result<Value> {
+        self.sync_with_options(store, action, e2ee_passphrase, false)
+            .await
+    }
+
+    /// Perform WebDAV sync with optional encrypted credential transfer.
+    /// Security invariant: `include_secrets == true` REQUIRES a non-empty `e2ee_passphrase`.
+    pub async fn sync_with_options(
+        &self,
+        store: Arc<Store>,
+        action: &str,
+        e2ee_passphrase: Option<&str>,
+        include_secrets: bool,
+    ) -> Result<Value> {
+        if action == "upload"
+            && include_secrets
+            && e2ee_passphrase.map(str::trim).unwrap_or("").is_empty()
+        {
+            return Err("上传连接密码必须设置端到端加密口令！".into());
+        }
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err("已有 WebDAV 操作正在进行".into());
         }
@@ -401,10 +420,26 @@ impl Dav {
                 let exists = head.status().as_u16() != 404;
                 let etag = head.headers().get("etag").cloned();
                 if exists&&!self.confirm("覆盖远端配置","用本机连接配置覆盖 WebDAV 的 allterm-config.json？不会上传 SSH 密码、私钥内容或主机信任记录。").await{return Ok(json!({"message":"已取消上传"}))}
-                let profiles = store.read().profiles;
+                let cfg = store.read();
+                let profiles = cfg.profiles;
                 let count = profiles.len();
-                let mut body = serde_json::to_vec_pretty(&Snapshot::new(profiles))
-                    .map_err(|e| e.to_string())?;
+                let mut snapshot = Snapshot::new(profiles);
+                snapshot.sftp_bookmarks = cfg.preferences.sftp_bookmarks.clone();
+                snapshot.local_bookmarks = cfg.preferences.local_bookmarks.clone();
+                snapshot.remote_bookmarks = cfg.preferences.remote_bookmarks.clone();
+                let mut secrets_count = 0_usize;
+                if include_secrets {
+                    for (id, enc) in &cfg.secrets {
+                        if let Ok(plain) = decrypt(enc) {
+                            if !plain.is_empty() {
+                                snapshot.secrets.insert(id.clone(), plain);
+                                secrets_count += 1;
+                            }
+                        }
+                    }
+                }
+                let mut body =
+                    serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
                 if let Some(pass) = e2ee_passphrase.filter(|p| !p.is_empty()) {
                     body = e2ee_encrypt(&body, pass)?;
                 }
@@ -429,7 +464,12 @@ impl Dav {
                     timestamp_secs: ts,
                     count,
                 });
-                Ok(json!({"message":format!("已上传 {count} 个连接配置")}))
+                let msg = if include_secrets {
+                    format!("已加密上传 {count} 个连接配置（含 {secrets_count} 条加密密码）")
+                } else {
+                    format!("已上传 {count} 个连接配置")
+                };
+                Ok(json!({"message": msg}))
             }
             "download" => {
                 let r = self
@@ -450,12 +490,45 @@ impl Dav {
                     bytes.extend_from_slice(&chunk);
                 }
                 let plain = e2ee_decrypt(&bytes, e2ee_passphrase.unwrap_or_default())?;
-                let snapshot: Snapshot = serde_json::from_slice(&plain)
+                let mut snapshot: Snapshot = serde_json::from_slice(&plain)
                     .map_err(|_| "远端配置不是有效的 AllTerm JSON 文件")?;
+                let restored_secrets = std::mem::take(&mut snapshot.secrets);
+                let restored_bookmarks = std::mem::take(&mut snapshot.sftp_bookmarks);
+                let restored_local_bookmarks = std::mem::take(&mut snapshot.local_bookmarks);
+                let restored_remote_bookmarks = std::mem::take(&mut snapshot.remote_bookmarks);
+                let restored_secrets_count = restored_secrets.len();
                 let profiles = snapshot.validate()?;
                 let count = profiles.len();
-                if !self.confirm("恢复 WebDAV 配置",&format!("用远端 {count} 个连接替换本机连接？\n原配置备份到 connections.before-webdav.json。保存的 SSH 密码将清除；主机信任记录保留，现有会话不关闭。")).await{return Ok(json!({"message":"已取消恢复"}))}
-                store.restore(profiles)?;
+                let prompt_text = if restored_secrets_count > 0 {
+                    format!("用远端 {count} 个连接（含 {restored_secrets_count} 条加密密码）替换本机连接？\n原配置备份到 connections.before-webdav.json。")
+                } else {
+                    format!("用远端 {count} 个连接替换本机连接？\n原配置备份到 connections.before-webdav.json。保存的 SSH 密码将清除；主机信任记录保留，现有会话不关闭。")
+                };
+                if !self.confirm("恢复 WebDAV 配置", &prompt_text).await {
+                    return Ok(json!({"message":"已取消恢复"}));
+                }
+                if !restored_secrets.is_empty() {
+                    store.restore_with_secrets(profiles, restored_secrets)?;
+                } else {
+                    store.restore(profiles)?;
+                }
+                if !restored_bookmarks.is_empty()
+                    || !restored_local_bookmarks.is_empty()
+                    || !restored_remote_bookmarks.is_empty()
+                {
+                    let _ = store.update(|c| {
+                        if !restored_bookmarks.is_empty() {
+                            c.preferences.sftp_bookmarks = restored_bookmarks;
+                        }
+                        if !restored_local_bookmarks.is_empty() {
+                            c.preferences.local_bookmarks = restored_local_bookmarks;
+                        }
+                        if !restored_remote_bookmarks.is_empty() {
+                            c.preferences.remote_bookmarks = restored_remote_bookmarks;
+                        }
+                        Ok(())
+                    });
+                }
                 if let Ok(mut g) = self.last_etag.lock() {
                     *g = etag;
                 }
@@ -467,7 +540,12 @@ impl Dav {
                     timestamp_secs: ts,
                     count,
                 });
-                Ok(json!({"message":format!("已恢复 {count} 个连接，原配置已在本机备份")}))
+                let msg = if restored_secrets_count > 0 {
+                    format!("已恢复 {count} 个连接及 {restored_secrets_count} 条加密密码，原配置已备份")
+                } else {
+                    format!("已恢复 {count} 个连接，原配置已在本机备份")
+                };
+                Ok(json!({"message": msg}))
             }
             _ => Err("无效的同步操作".into()),
         }
@@ -788,6 +866,23 @@ mod tests {
             .await
             .unwrap_err()
             .contains("重定向"));
+    }
+
+    #[tokio::test]
+    async fn upload_with_secrets_requires_non_empty_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::load(dir.path().join("connections.json")).unwrap());
+        let dav = Dav::new();
+        let err = dav
+            .sync_with_options(store.clone(), "upload", None, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("必须设置端到端加密口令"));
+        let err2 = dav
+            .sync_with_options(store, "upload", Some("   "), true)
+            .await
+            .unwrap_err();
+        assert!(err2.contains("必须设置端到端加密口令"));
     }
 
     #[test]

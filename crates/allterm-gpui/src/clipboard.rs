@@ -46,14 +46,36 @@ pub fn is_cut_keystroke(ks: &Keystroke) -> bool {
         && ks.key.eq_ignore_ascii_case("x")
 }
 
-/// Handles single-line text editing + clipboard shortcuts (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`,
-/// `Shift+Insert`, `Ctrl+Backspace`, `Backspace`, and printable characters).
-/// Returns `true` if `buf` was mutated and the view should re-render.
-pub fn handle_single_line_key(buf: &mut String, ks: &Keystroke, is_secret: bool) -> bool {
+pub fn is_select_all_keystroke(ks: &Keystroke) -> bool {
+    ks.modifiers.control
+        && !ks.modifiers.shift
+        && !ks.modifiers.alt
+        && !ks.modifiers.platform
+        && ks.key.eq_ignore_ascii_case("a")
+}
+
+/// Handles single-line text editing + clipboard + `Ctrl+A` select-all shortcuts.
+/// Returns `true` if `buf` or `select_all` changed and the view should re-render.
+pub fn handle_single_line_key_with_selection(
+    buf: &mut String,
+    select_all: &mut bool,
+    ks: &Keystroke,
+    is_secret: bool,
+) -> bool {
+    if is_select_all_keystroke(ks) {
+        let next = !buf.is_empty();
+        let changed = *select_all != next;
+        *select_all = next;
+        return changed;
+    }
     if is_paste_keystroke(ks) {
         if let Some(txt) = read_text() {
             let clean = sanitize_single_line(&txt);
-            if !clean.is_empty() {
+            if !clean.is_empty() || *select_all {
+                if *select_all {
+                    buf.clear();
+                    *select_all = false;
+                }
                 buf.push_str(&clean);
                 return true;
             }
@@ -69,30 +91,55 @@ pub fn handle_single_line_key(buf: &mut String, ks: &Keystroke, is_secret: bool)
     if is_cut_keystroke(ks) {
         if !is_secret && !buf.is_empty() && write_text(buf) {
             buf.clear();
+            *select_all = false;
             return true;
         }
         return false;
     }
     if ks.modifiers.control && ks.key == "backspace" {
-        if !buf.is_empty() {
+        let had = !buf.is_empty() || *select_all;
+        buf.clear();
+        *select_all = false;
+        return had;
+    }
+    if ks.key == "backspace" || ks.key == "delete" {
+        if *select_all {
             buf.clear();
+            *select_all = false;
             return true;
         }
-        return false;
+        return if ks.key == "backspace" {
+            buf.pop().is_some()
+        } else {
+            false
+        };
     }
-    if ks.key == "backspace" {
-        return buf.pop().is_some();
+    if matches!(ks.key.as_str(), "left" | "right" | "home" | "end") && *select_all {
+        *select_all = false;
+        return true;
     }
     if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
         if let Some(ch) = &ks.key_char {
             let clean: String = ch.chars().filter(|c| !c.is_control()).collect();
             if !clean.is_empty() {
+                if *select_all {
+                    buf.clear();
+                    *select_all = false;
+                }
                 buf.push_str(&clean);
                 return true;
             }
         }
     }
     false
+}
+
+/// Handles single-line text editing + clipboard shortcuts (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`,
+/// `Shift+Insert`, `Ctrl+Backspace`, `Backspace`, and printable characters).
+/// Returns `true` if `buf` was mutated and the view should re-render.
+pub fn handle_single_line_key(buf: &mut String, ks: &Keystroke, is_secret: bool) -> bool {
+    let mut select_all = false;
+    handle_single_line_key_with_selection(buf, &mut select_all, ks, is_secret)
 }
 
 #[cfg(test)]
@@ -143,5 +190,35 @@ mod tests {
         let ctrl_bs = Keystroke::parse("ctrl-backspace").unwrap();
         assert!(handle_single_line_key(&mut buf, &ctrl_bs, false));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn select_all_replaces_or_clears_buffer() {
+        let mut buf = "old-value".to_string();
+        let mut sel = false;
+        let ctrl_a = Keystroke::parse("ctrl-a").unwrap();
+        assert!(is_select_all_keystroke(&ctrl_a));
+        assert!(handle_single_line_key_with_selection(
+            &mut buf, &mut sel, &ctrl_a, false
+        ));
+        assert!(sel);
+
+        let mut typed = Keystroke::parse("x").unwrap();
+        typed.key_char = Some("x".into());
+        assert!(handle_single_line_key_with_selection(
+            &mut buf, &mut sel, &typed, false
+        ));
+        assert!(!sel);
+        assert_eq!(buf, "x");
+
+        assert!(handle_single_line_key_with_selection(
+            &mut buf, &mut sel, &ctrl_a, false
+        ));
+        let bs = Keystroke::parse("backspace").unwrap();
+        assert!(handle_single_line_key_with_selection(
+            &mut buf, &mut sel, &bs, false
+        ));
+        assert!(buf.is_empty());
+        assert!(!sel);
     }
 }

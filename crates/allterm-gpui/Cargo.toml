@@ -1,6 +1,6 @@
 [package]
 name = "allterm"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Native GPU-accelerated desktop UI for AllTerm powered by gpui-fast"
 

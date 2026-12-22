@@ -66,6 +66,49 @@ impl Entry {
             let _ = killer.kill();
         }
     }
+    pub async fn exec_ssh(&self, command: &str, timeout: Duration) -> Result<String> {
+        if *self.cancel.borrow() {
+            return Err("SSH 会话已关闭".into());
+        }
+        let ssh = self.ssh.get().ok_or("当前不是已连接的 SSH 会话")?;
+        let mut closed = self.cancel.subscribe();
+        let cmd = command.to_string();
+        let run = async {
+            let mut channel = ssh.channel_open_session().await.map_err(|e| e.to_string())?;
+            channel
+                .exec(true, cmd.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::with_capacity(4096);
+            const MAX_BYTES: usize = 256 * 1024;
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { ref data } => {
+                        let remain = MAX_BYTES.saturating_sub(out.len());
+                        if remain == 0 {
+                            break;
+                        }
+                        let take = data.len().min(remain);
+                        out.extend_from_slice(&data[..take]);
+                    }
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            let _ = channel.close().await;
+            Ok::<String, String>(String::from_utf8_lossy(&out).into_owned())
+        };
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err("SSH 会话已关闭".into()),
+            res = tokio::time::timeout(timeout, run) => res.map_err(|_| "命令执行超时".to_string())?,
+        }
+    }
+    pub async fn ping_ssh_ms(&self) -> Result<u64> {
+        let started = std::time::Instant::now();
+        let _ = self.exec_ssh(":", Duration::from_secs(4)).await?;
+        Ok(started.elapsed().as_millis().max(1) as u64)
+    }
     pub async fn sftp(&self) -> Result<&SftpSession> {
         if *self.cancel.borrow() { return Err("SSH 会话已关闭".into()); }
         if let Some(files) = self.files.get() { return Ok(files); }
@@ -279,7 +322,75 @@ impl Sessions {
         }
         result
     }
+    pub async fn open_local_shell(
+        self: &Arc<Self>,
+        id: String,
+        spec: crate::local_shells::LocalShellSpec,
+        store: Arc<Store>,
+        sink: Sink,
+    ) -> Result<()> {
+        if id.is_empty() || id.len() > 128 {
+            return Err("会话 ID 无效".into());
+        }
+        let (tx, rx) = mpsc::channel(64);
+        let (cancel, closed) = watch::channel(false);
+        let (drained, _) = watch::channel(false);
+        let entry = Arc::new(Entry {
+            input: tx,
+            cancel,
+            permits: Arc::new(Semaphore::new(256 * 1024)),
+            drained,
+            sink,
+            ssh: OnceCell::new(),
+            tunnels: Arc::new(Mutex::new(HashMap::new())),
+            remote_targets: Arc::new(Mutex::new(HashMap::new())),
+            files: OnceCell::new(),
+            ftp: OnceCell::new(),
+            auth: Mutex::new(None),
+            queued_transfers: Default::default(),
+            serial: Mutex::new(None),
+            parents: Mutex::new(Vec::new()),
+            killer: Mutex::new(None),
+        });
+        {
+            let mut items = self.0.lock().unwrap();
+            if items.contains_key(&id) {
+                return Err("重复的会话 ID".into());
+            }
+            items.insert(id.clone(), entry.clone());
+        }
+        let (output, out_rx) = mpsc::channel::<Vec<u8>>(8);
+        let output_entry = entry.clone();
+        let output_id = id.clone();
+        tokio::spawn(async move {
+            pump(output_id, output_entry, out_rx).await;
+        });
+        let preferences = store.inspect(|c| c.preferences.clone());
+        let result = self
+            .open_local_with_spec(id.clone(), entry.clone(), rx, closed, output, preferences, Some(spec))
+            .await;
+        if let Err(error) = &result {
+            entry.emit(&id, "error", error);
+            self.close(&id);
+        } else {
+            entry.emit(&id, "ready", "");
+        }
+        result
+    }
     async fn open_local(
+        self: &Arc<Self>,
+        id: String,
+        entry: Arc<Entry>,
+        rx: mpsc::Receiver<Input>,
+        closed: watch::Receiver<bool>,
+        output: mpsc::Sender<Vec<u8>>,
+        preferences: crate::store::Preferences,
+    ) -> Result<()> {
+        self.open_local_with_spec(id, entry, rx, closed, output, preferences, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn open_local_with_spec(
         self: &Arc<Self>,
         id: String,
         entry: Arc<Entry>,
@@ -287,6 +398,7 @@ impl Sessions {
         mut closed: watch::Receiver<bool>,
         output: mpsc::Sender<Vec<u8>>,
         preferences: crate::store::Preferences,
+        explicit_spec: Option<crate::local_shells::LocalShellSpec>,
     ) -> Result<()> {
         let (master, mut writer, mut reader, mut child) = tokio::task::spawn_blocking(move || {
             let pair = native_pty_system()
@@ -296,28 +408,25 @@ impl Sessions {
                     pixel_width: 0,
                     pixel_height: 0,
                 })
-                .map_err(|e| e.to_string())?;
-            let executable = if cfg!(windows) {
-                match preferences.shell.as_str() {
-                    "pwsh" => "pwsh.exe",
-                    "cmd" => "cmd.exe",
-                    _ => "powershell.exe",
-                }
-            } else {
-                "/bin/bash"
-            };
-            let mut cmd = CommandBuilder::new(executable);
-            if cfg!(windows) && preferences.shell != "cmd" {
-                cmd.arg("-NoLogo");
-                if !preferences.load_profile {
-                    cmd.arg("-NoProfile");
-                }
+                .map_err(|e| format!("初始化终端 PTY 失败：{e}"))?;
+            let spec = explicit_spec
+                .unwrap_or_else(|| crate::local_shells::resolve_shell_by_id(&preferences.shell));
+            let mut cmd = CommandBuilder::new(&spec.executable);
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            for arg in spec.apply_profile_flag(preferences.load_profile) {
+                cmd.arg(arg);
             }
             if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             {
-                cmd.cwd(home);
+                if std::path::Path::new(&home).is_dir() {
+                    cmd.cwd(home);
+                }
             }
-            let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+            let child = pair
+                .slave
+                .spawn_command(cmd)
+                .map_err(|e| format!("启动本地终端 {} ({}) 失败：{e}", spec.name, spec.executable))?;
             let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
             let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
             drop(pair.slave);
@@ -350,7 +459,7 @@ impl Sessions {
         tokio::spawn(async move {
             use std::io::Write;
             loop {
-                tokio::select! {_=closed.changed()=>break,input=rx.recv()=>match input{Some(Input::Data(data))=>{if writer.write_all(data.as_bytes()).is_err(){break;}},Some(Input::Resize(cols,rows))=>{let _=master.resize(PtySize{cols,rows,pixel_width:0,pixel_height:0});},None|Some(Input::Close)=>break},_=tokio::time::sleep(Duration::from_millis(250))=>{if child.try_wait().ok().flatten().is_some(){break;}}}
+                tokio::select! {_=closed.changed()=>break,input=rx.recv()=>match input{Some(Input::Data(data))=>{if writer.write_all(data.as_bytes()).and_then(|_| writer.flush()).is_err(){break;}},Some(Input::Resize(cols,rows))=>{let _=master.resize(PtySize{cols,rows,pixel_width:0,pixel_height:0});},None|Some(Input::Close)=>break},_=tokio::time::sleep(Duration::from_millis(250))=>{if child.try_wait().ok().flatten().is_some(){break;}}}
             }
             drop(writer);
             drop(master);
@@ -812,5 +921,71 @@ mod tests {
             text.push_str(&d.push(&[*byte]));
         }
         assert_eq!(text, "终端✓");
+    }
+    #[tokio::test]
+    async fn local_shell_emits_output_with_dsr_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::load(dir.path().join("connections.json")).unwrap());
+        let sessions = Arc::new(Sessions::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let sink: Sink = Arc::new(move |ev| tx.send(ev).is_ok());
+
+        #[cfg(windows)]
+        let spec = crate::local_shells::LocalShellSpec {
+            id: "cmd-test".into(),
+            name: "CMD Test".into(),
+            executable: "cmd.exe".into(),
+            args: vec!["/c".into(), "echo ALLTERM_PTY_OK".into()],
+            os_icon: "windows".into(),
+        };
+        #[cfg(not(windows))]
+        let spec = crate::local_shells::LocalShellSpec {
+            id: "sh-test".into(),
+            name: "SH Test".into(),
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo ALLTERM_PTY_OK".into()],
+            os_icon: "linux".into(),
+        };
+
+        sessions
+            .open_local_shell("test-local-pty".into(), spec, store, sink)
+            .await
+            .unwrap();
+
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            else {
+                break;
+            };
+            let kind = ev["type"].as_str().unwrap_or("");
+            if kind == "data" {
+                if let Some(chunk) = ev["data"].as_str() {
+                    collected.push_str(chunk);
+                    if chunk.contains("\x1b[6n") {
+                        if let Ok(entry) = sessions.get("test-local-pty") {
+                            let _ = entry.input.try_send(Input::Data("\x1b[1;1R".into()));
+                        }
+                    }
+                }
+                if let Some(bytes) = ev["bytes"].as_u64() {
+                    if let Ok(entry) = sessions.get("test-local-pty") {
+                        entry.permits.add_permits(bytes as usize);
+                    }
+                }
+                if collected.contains("ALLTERM_PTY_OK") {
+                    break;
+                }
+            } else if matches!(kind, "exit" | "error") {
+                break;
+            }
+        }
+        sessions.close("test-local-pty");
+        assert!(
+            collected.contains("ALLTERM_PTY_OK"),
+            "expected local PTY output to contain ALLTERM_PTY_OK, got: {collected:?}"
+        );
     }
 }

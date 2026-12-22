@@ -8,6 +8,12 @@ pub struct Item {
     pub link: bool,
     pub size: u64,
     pub modified: u64,
+    #[serde(default)]
+    pub permissions: Option<u32>,
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub gid: Option<u32>,
 }
 impl Item {
     pub fn sftp(name: String, meta: russh_sftp::protocol::FileAttributes) -> Self {
@@ -17,6 +23,9 @@ impl Item {
             link: meta.is_symlink() || (meta.permissions.is_some() && meta.file_type().is_other()),
             size: meta.size.unwrap_or(0),
             modified: meta.mtime.unwrap_or(0) as u64,
+            permissions: meta.permissions,
+            uid: meta.uid,
+            gid: meta.gid,
         }
     }
     pub fn ftp(meta: suppaftp::list::File) -> Self {
@@ -30,6 +39,9 @@ impl Item {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            permissions: None,
+            uid: None,
+            gid: None,
         }
     }
 }

@@ -936,6 +936,8 @@ pub enum WorkloadKind {
         duration_secs: u32,
     },
     CheckStatus,
+    SuspendAll,
+    ResumeAll,
     StopAll,
 }
 
@@ -1084,26 +1086,66 @@ for f in /tmp/allterm_*.pid; do
   pid=$(cat "$f" 2>/dev/null || true)
   name=$(basename "$f" .pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    echo "运行中: $name (PID=$pid)"
+    stat=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+    if [ -f "/tmp/${name}.paused" ] || printf '%s' "$stat" | grep -q 'T'; then
+      echo "已挂起: $name (PID=$pid)"
+    else
+      echo "运行中: $name (PID=$pid)"
+    fi
     found=1
   else
-    rm -f "$f"
+    rm -f "$f" "/tmp/${name}.paused"
   fi
 done
 if [ "$found" -eq 0 ]; then
   echo "当前无运行中的 AllTerm 资源占用脚本"
 fi"#
             .into(),
+            Self::SuspendAll => r#"suspended=0
+for f in /tmp/allterm_*.pid; do
+  [ -f "$f" ] || continue
+  pid=$(cat "$f" 2>/dev/null || true)
+  name=$(basename "$f" .pid)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    pkill -STOP -P "$pid" 2>/dev/null || true
+    kill -STOP "$pid" 2>/dev/null || true
+    touch "/tmp/${name}.paused"
+    suspended=$((suspended + 1))
+  else
+    rm -f "$f" "/tmp/${name}.paused"
+  fi
+done
+echo "已挂起 $suspended 个 AllTerm 占用脚本（进程与显存/内存保留，CPU 算力暂停）""#
+            .into(),
+            Self::ResumeAll => r#"resumed=0
+for f in /tmp/allterm_*.pid; do
+  [ -f "$f" ] || continue
+  pid=$(cat "$f" 2>/dev/null || true)
+  name=$(basename "$f" .pid)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -CONT "$pid" 2>/dev/null || true
+    pkill -CONT -P "$pid" 2>/dev/null || true
+    rm -f "/tmp/${name}.paused"
+    resumed=$((resumed + 1))
+  else
+    rm -f "$f" "/tmp/${name}.paused"
+  fi
+done
+echo "已恢复 $resumed 个 AllTerm 占用脚本""#
+            .into(),
             Self::StopAll => r#"stopped=0
 for f in /tmp/allterm_*.pid; do
   [ -f "$f" ] || continue
   pid=$(cat "$f" 2>/dev/null || true)
+  name=$(basename "$f" .pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -CONT "$pid" 2>/dev/null || true
+    pkill -CONT -P "$pid" 2>/dev/null || true
     pkill -P "$pid" 2>/dev/null || true
     kill "$pid" 2>/dev/null || true
     stopped=$((stopped + 1))
   fi
-  rm -f "$f"
+  rm -f "$f" "/tmp/${name}.paused"
 done
 echo "已停止并清理 $stopped 个 AllTerm 占用脚本""#
             .into(),
@@ -1203,6 +1245,15 @@ mod tests {
         let stop = WorkloadKind::StopAll.build_script();
         assert!(stop.contains("/tmp/allterm_*.pid"));
         assert!(stop.contains("pkill -P"));
+        assert!(stop.contains("kill -CONT"));
+
+        let suspend = WorkloadKind::SuspendAll.build_script();
+        assert!(suspend.contains("kill -STOP"));
+        assert!(suspend.contains(".paused"));
+
+        let resume = WorkloadKind::ResumeAll.build_script();
+        assert!(resume.contains("kill -CONT"));
+        assert!(resume.contains("rm -f"));
 
         // Verify GPU idle & summary helpers
         let idle_gpu = GpuDevice {

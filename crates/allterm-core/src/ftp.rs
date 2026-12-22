@@ -190,6 +190,9 @@ impl Client {
                 link: false,
                 size: 0,
                 modified: 0,
+                permissions: None,
+                uid: None,
+                gid: None,
             }));
         }
         let path = path.trim_end_matches('/');

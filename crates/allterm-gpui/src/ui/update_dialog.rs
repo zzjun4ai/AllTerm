@@ -1,7 +1,7 @@
 use crate::app::AllTermApp;
 use crate::i18n::tr;
 use crate::theme;
-use crate::ui::widgets::{modal_backdrop, setting_pill};
+use crate::ui::widgets::{modal_backdrop_sized, setting_pill};
 use allterm_core::updater::{SelectableComponent, UpdateChannel, CURRENT_VERSION};
 use gpui::{div, prelude::*, px, Context, MouseButton, SharedString};
 
@@ -42,13 +42,19 @@ pub fn render_update_dialog(
         .collect();
     let components: Vec<SelectableComponent> = app.update_components.clone();
 
-    modal_backdrop(
+    modal_backdrop_sized(
         tr("发现新版本 · 选择性更新", "Software Update · Selective"),
+        560.0,
+        Some(460.0),
         cx.listener(|this, _, _, cx| {
             this.update_dialog_open = false;
             cx.notify();
         }),
         div()
+            .id("update-dialog-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(12.0))

@@ -5,14 +5,13 @@ use crate::theme;
 use crate::tooltip::tip;
 use crate::ui::widgets::sync_badge;
 use allterm_core::store::Protocol;
-use allterm_core::updater::CURRENT_VERSION;
 use gpui::{div, prelude::*, px, Context, MouseButton};
 
 pub type FocusedStatusInfo = (String, Protocol, SessionStatus, Option<(u16, u16)>, bool);
 
-/// Standardized 24px flat status bar following `02-ui-design-system.md` §5.4:
+/// Standardized 24px flat status bar following `02-ui-design-system.md`:
 /// - Left: WebDAV SyncBadge + Update Available pill + active session / ready summary
-/// - Right: GPU summary pill + terminal grid size + RAM usage + version
+/// - Right: GPU summary pill + Server CPU% + terminal grid size + Encoding + Term type
 pub fn render_status_bar(
     app: &AllTermApp,
     focused_status_info: Option<&FocusedStatusInfo>,
@@ -26,29 +25,38 @@ pub fn render_status_bar(
         .first()
         .map(|r| r.tag_name.clone());
 
-    let gpu_pill = app
+    let latest_sample = app
         .active_ssh_monitor_target(cx)
-        .and_then(|(pid, _, _)| app.bridge.core.monitor.latest(&pid))
-        .and_then(|s| {
-            let (tot, idle, util, used, _free, vram) = s.gpu_summary();
-            if tot == 0 {
-                None
-            } else {
-                let vpct = if vram > 0.0 {
-                    (100.0 * used / vram).min(100.0)
-                } else {
-                    0.0
-                };
-                Some((
-                    idle > 0,
-                    format!("GPU 空闲 {idle}/{tot} · 显存 {vpct:.0}% · 算力 {util:.0}%"),
-                ))
-            }
-        });
+        .and_then(|(pid, _, _)| app.bridge.core.monitor.latest(&pid));
 
-    let ram_label = app
-        .cached_ram_mb
-        .map(|mb| format!("RAM {mb}MB"));
+    let gpu_pill = latest_sample.as_ref().and_then(|s| {
+        let (tot, idle, util, used, _free, vram) = s.gpu_summary();
+        if tot == 0 {
+            None
+        } else {
+            let vpct = if vram > 0.0 {
+                (100.0 * used / vram).min(100.0)
+            } else {
+                0.0
+            };
+            Some((
+                idle > 0,
+                format!("GPU 空闲 {idle}/{tot} · 显存 {vpct:.0}% · 算力 {util:.0}%"),
+            ))
+        }
+    });
+
+    let cpu_pill = latest_sample.as_ref().map(|s| {
+        let cpu = s.host.cpu_percent;
+        let level = if cpu >= 85.0 {
+            theme::status_crit()
+        } else if cpu >= 60.0 {
+            theme::status_warn()
+        } else {
+            theme::status_ok()
+        };
+        (level, format!("CPU {cpu:.1}%"))
+    });
 
     div()
         .h(px(24.0))
@@ -70,7 +78,7 @@ pub fn render_status_bar(
                     &dav_status,
                     has_webdav,
                     cx.listener(|this, _, _, cx| {
-                        this.settings_open = true;
+                        this.section = crate::app::ActiveSection::Settings;
                         this.settings_tab = SettingsTab::Sync;
                         cx.notify();
                     }),
@@ -81,7 +89,7 @@ pub fn render_status_bar(
                             .id("sb-update-badge")
                             .px(px(6.0))
                             .py(px(1.0))
-                            .rounded(px(4.0))
+                            .rounded(px(6.0))
                             .bg(theme::accent_subtle())
                             .hover(|s| s.bg(theme::bg_hover()))
                             .cursor_pointer()
@@ -90,13 +98,11 @@ pub fn render_status_bar(
                             .gap(px(4.0))
                             .text_color(theme::accent_mint())
                             .tooltip(tip(tr("点击打开选择性更新窗口", "Click to open selective updater")))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded(px(99.0))
-                                    .bg(theme::accent_mint()),
-                            )
+                            .child(crate::icons::icon(
+                                crate::icons::Icon::CircleArrowUp,
+                                12.0,
+                                theme::accent_mint(),
+                            ))
                             .child(format!("{} {tag}", tr("更新可用", "Update")))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -185,7 +191,47 @@ pub fn render_status_bar(
                     focused_status_info.and_then(|(_, _, _, sz, _)| *sz),
                     |el, (cols, rows)| el.child(format!("{cols} × {rows}")),
                 )
-                .when_some(ram_label, |el, ram| el.child(ram))
-                .child(format!("v{CURRENT_VERSION}")),
+                .child(match cpu_pill {
+                    Some((color, label)) => div()
+                        .id("sb-cpu-pill")
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme::bg_elevated())
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .cursor_pointer()
+                        .text_color(color)
+                        .tooltip(tip(tr(
+                            "服务器实时 CPU 占用，点击打开监控面板",
+                            "Server CPU usage, click to open monitor",
+                        )))
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_aux_panel(AuxTab::Monitor, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    None => div().text_color(theme::text_muted()).child("CPU --").into_any_element(),
+                })
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme::bg_elevated())
+                        .text_color(theme::text_secondary())
+                        .child("UTF-8"),
+                )
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme::bg_elevated())
+                        .text_color(theme::text_muted())
+                        .child("xterm-256color"),
+                ),
         )
 }
