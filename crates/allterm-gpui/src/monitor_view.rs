@@ -47,7 +47,7 @@ pub struct MonitorView {
     pub bridge: Arc<AppBridge>,
     pub selected_server_id: Option<String>,
     pub detail_tab: DetailTab,
-    pub collecting: bool,
+    pub collecting_ids: BTreeSet<String>,
     pub auto_poll: bool,
     pub last_error: Option<String>,
     pub quick_script_mode: QuickScriptMode,
@@ -65,7 +65,7 @@ impl MonitorView {
             bridge,
             selected_server_id: None,
             detail_tab: DetailTab::Gpu,
-            collecting: false,
+            collecting_ids: BTreeSet::new(),
             auto_poll: true,
             last_error: None,
             quick_script_mode: QuickScriptMode::GpuMem,
@@ -147,6 +147,26 @@ impl MonitorView {
         cx.notify();
     }
 
+    pub fn is_collecting(&self, server_id: &str) -> bool {
+        self.collecting_ids.contains(server_id)
+    }
+
+    pub fn collect_all_connected(
+        &mut self,
+        active_ssh: &std::collections::HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<(String, String)> = active_ssh
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (server_id, sid) in targets {
+            if !self.collecting_ids.contains(&server_id) {
+                self.trigger_collect(server_id, Some(sid), cx);
+            }
+        }
+    }
+
     pub fn trigger_collect(
         &mut self,
         server_id: String,
@@ -165,22 +185,29 @@ impl MonitorView {
             return;
         };
 
-        self.collecting = true;
+        if !self.collecting_ids.insert(server_id.clone()) {
+            return;
+        }
         self.last_error = None;
         cx.notify();
 
         let bridge = self.bridge.clone();
+        let server_id_task = server_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let rt = bridge.rt.clone();
         rt.spawn(async move {
-            let res = bridge.core.monitor.collect_from_entry(&server_id, &entry).await;
+            let res = bridge
+                .core
+                .monitor
+                .collect_from_entry(&server_id_task, &entry)
+                .await;
             let _ = tx.send(res);
         });
 
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |view, cx| {
-                view.collecting = false;
+                view.collecting_ids.remove(&server_id);
                 match res {
                     Ok(Ok(_sample)) => {
                         view.last_error = None;
@@ -481,7 +508,11 @@ pub fn render_monitor_panel(
                                         .when(active_sid.is_some(), |el| {
                                             el.child(
                                                 small_btn(
-                                                    if view.collecting { "采集中…" } else { "采集" },
+                                                    if view.is_collecting(&pid_collect) {
+                                                        "采集中…"
+                                                    } else {
+                                                        "采集"
+                                                    },
                                                     false,
                                                 )
                                                 .on_mouse_down(
@@ -633,7 +664,7 @@ fn render_server_detail(
                         )
                         .child(
                             small_btn(
-                                if view.collecting {
+                                if view.is_collecting(&server_id_collect) {
                                     "采集中…"
                                 } else {
                                     "刷新采集"
@@ -1666,8 +1697,9 @@ fn render_scripts_panel(
                             };
                             div()
                                 .id(SharedString::from(format!("wk-gpu-{idx}")))
-                                .px(px(8.0))
-                                .py(px(4.0))
+                                .relative()
+                                .px(px(10.0))
+                                .py(px(5.0))
                                 .rounded(px(6.0))
                                 .cursor_pointer()
                                 .flex()
@@ -1681,6 +1713,24 @@ fn render_scripts_panel(
                                 .text_color(if active { theme::text_primary() } else { dot_color })
                                 .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
                                 .child(format!("GPU {idx} ({pct:.0}%)"))
+                                .when(active, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-5.0))
+                                            .right(px(-5.0))
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded_full()
+                                            .bg(theme::accent_mint())
+                                            .text_size(px(9.0))
+                                            .text_color(theme::bg_base())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child("✓"),
+                                    )
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -1697,7 +1747,11 @@ fn render_scripts_panel(
                                 .map(|i| format!("#{i}"))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            let rec_set = recommended_gpus.clone();
+                            let rec_set: BTreeSet<u32> = recommended_gpus.iter().copied().collect();
+                            let all_rec_selected = rec_set
+                                .iter()
+                                .all(|i| view.workload_gpu_indices.contains(i));
+                            let rec_set_click = rec_set.clone();
                             el.child(
                                 div()
                                     .text_size(px(11.0))
@@ -1705,14 +1759,31 @@ fn render_scripts_panel(
                                     .child(format!("建议占用: {rec_label} (<50% 显存)")),
                             )
                             .child(
-                                script_pill("wk-gpu-pick-free", tr("选推荐卡", "Pick Free"), false)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.workload_gpu_indices = rec_set.iter().copied().collect();
-                                            cx.notify();
-                                        }),
-                                    ),
+                                script_pill(
+                                    "wk-gpu-pick-free",
+                                    if all_rec_selected {
+                                        tr("取消推荐", "Clear Free")
+                                    } else {
+                                        tr("选推荐卡", "Pick Free")
+                                    },
+                                    all_rec_selected,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let already_all = rec_set_click
+                                            .iter()
+                                            .all(|i| this.workload_gpu_indices.contains(i));
+                                        if already_all {
+                                            for i in &rec_set_click {
+                                                this.workload_gpu_indices.remove(i);
+                                            }
+                                        } else {
+                                            this.workload_gpu_indices = rec_set_click.clone();
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
                             )
                         })
                         .when(recommended_gpus.is_empty() && !gpu_vram_pcts.is_empty(), |el| {
@@ -2106,7 +2177,7 @@ pub fn render_compact_monitor_panel(
                                     .child(icon(
                                         Icon::Refresh,
                                         12.0,
-                                        if view.collecting {
+                                        if pid_opt.as_deref().is_some_and(|id| view.is_collecting(id)) {
                                             theme::accent_mint()
                                         } else {
                                             theme::text_secondary()
@@ -2163,7 +2234,7 @@ pub fn render_compact_monitor_panel(
                 .text_size(px(ui_sm))
                 .text_color(theme::text_muted())
                 .child(if active_target.is_some() {
-                    if view.collecting {
+                    if pid_opt.as_deref().is_some_and(|id| view.is_collecting(id)) {
                         tr("正在采集当前 SSH 服务器资源指标…", "Collecting telemetry from active SSH server…")
                     } else {
                         tr(
@@ -2445,7 +2516,8 @@ pub fn render_compact_monitor_panel(
                                     };
                                     div()
                                         .id(SharedString::from(format!("qgpu-{idx}")))
-                                        .px(px(6.0))
+                                        .relative()
+                                        .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded(px(5.0))
                                         .cursor_pointer()
@@ -2460,6 +2532,24 @@ pub fn render_compact_monitor_panel(
                                         .text_color(if active { theme::text_primary() } else { dot_color })
                                         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
                                         .child(format!("#{idx} ({pct:.0}%)"))
+                                        .when(active, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-4.0))
+                                                    .right(px(-4.0))
+                                                    .w(px(12.0))
+                                                    .h(px(12.0))
+                                                    .rounded_full()
+                                                    .bg(theme::accent_mint())
+                                                    .text_size(px(8.0))
+                                                    .text_color(theme::bg_base())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child("✓"),
+                                            )
+                                        })
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
@@ -2471,17 +2561,38 @@ pub fn render_compact_monitor_panel(
                                         )
                                 }))
                                 .when(!recommended_gpus.is_empty(), |el| {
-                                    let rec_set = recommended_gpus.clone();
+                                    let rec_set: BTreeSet<u32> = recommended_gpus.iter().copied().collect();
+                                    let all_rec_selected = rec_set
+                                        .iter()
+                                        .all(|i| view.workload_gpu_indices.contains(i));
+                                    let rec_set_click = rec_set.clone();
                                     el.child(
-                                        script_pill("qgpu-pick-free", tr("选推荐", "Free"), false)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
+                                        script_pill(
+                                            "qgpu-pick-free",
+                                            if all_rec_selected {
+                                                tr("取消", "Clear")
+                                            } else {
+                                                tr("选推荐", "Free")
+                                            },
+                                            all_rec_selected,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let already_all = rec_set_click
+                                                    .iter()
+                                                    .all(|i| this.workload_gpu_indices.contains(i));
+                                                if already_all {
+                                                    for i in &rec_set_click {
+                                                        this.workload_gpu_indices.remove(i);
+                                                    }
+                                                } else {
                                                     this.workload_gpu_indices =
-                                                        rec_set.iter().copied().collect();
-                                                    cx.notify();
-                                                }),
-                                            ),
+                                                        rec_set_click.clone();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                 }),
                         )

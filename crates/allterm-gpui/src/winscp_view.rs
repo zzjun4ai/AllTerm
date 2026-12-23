@@ -775,14 +775,7 @@ pub fn render_winscp_dual_pane(
                                     Icon::FolderPlus,
                                     tr("新建文件夹", "New Folder"),
                                     cx.listener(|this, _, window, cx| {
-                                        this.action_prompt =
-                                            Some(crate::files_view::FileActionPrompt {
-                                                kind: "local_mkdir",
-                                                name: String::new(),
-                                                select_all: false,
-                                            });
-                                        window.focus(&this.action_focus, cx);
-                                        cx.notify();
+                                        this.start_inline_create(true, "local_mkdir", true, window, cx);
                                     }),
                                 ))
                                 .child(ws_svg_btn(
@@ -790,14 +783,7 @@ pub fn render_winscp_dual_pane(
                                     Icon::FilePlus,
                                     tr("新建文件", "New File"),
                                     cx.listener(|this, _, window, cx| {
-                                        this.action_prompt =
-                                            Some(crate::files_view::FileActionPrompt {
-                                                kind: "local_touch",
-                                                name: String::new(),
-                                                select_all: false,
-                                            });
-                                        window.focus(&this.action_focus, cx);
-                                        cx.notify();
+                                        this.start_inline_create(true, "local_touch", false, window, cx);
                                     }),
                                 ))
                                 .child(ws_svg_btn_enabled(
@@ -869,7 +855,8 @@ pub fn render_winscp_dual_pane(
                         .child(
                             div()
                                 .id("ws-local-list-wrap")
-                                .relative()
+                                .flex()
+                                .flex_col()
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_hidden()
@@ -886,8 +873,24 @@ pub fn render_winscp_dual_pane(
                                         cx.notify();
                                     }),
                                 )
+                                .when_some(
+                                    view.inline_create.as_ref().filter(|c| c.is_local).cloned(),
+                                    |el, create| {
+                                        el.child(crate::files_view::render_inline_create_row(
+                                            &create,
+                                            &view.create_focus,
+                                            cx,
+                                        ))
+                                    },
+                                )
                                 .child(
-                                    uniform_list(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(
+                                            uniform_list(
                                         "winscp-local-list",
                                         local_len,
                                         cx.processor(
@@ -965,6 +968,7 @@ pub fn render_winscp_dual_pane(
                                                                       window,
                                                                       cx| {
                                                                     this.active_pane_is_local = true;
+                                                                    this.inline_create = None;
                                                                     window.focus(&this.panel_focus, cx);
                                                                     if ev.click_count >= 2 {
                                                                         if name_c == ".." {
@@ -1055,6 +1059,7 @@ pub fn render_winscp_dual_pane(
                                 "wsl-list-sb",
                                 &view.local_scroll.0.borrow().base_handle.clone(),
                             )),
+                                ),
                         )
                         .when(local_bookmarks_open, |el| {
                             el.child(
@@ -1378,14 +1383,7 @@ pub fn render_winscp_dual_pane(
                                     tr("新建文件夹", "New Folder"),
                                     has_session,
                                     cx.listener(|this, _, window, cx| {
-                                        this.action_prompt =
-                                            Some(crate::files_view::FileActionPrompt {
-                                                kind: "mkdir",
-                                                name: String::new(),
-                                                select_all: false,
-                                            });
-                                        window.focus(&this.action_focus, cx);
-                                        cx.notify();
+                                        this.start_inline_create(false, "mkdir", true, window, cx);
                                     }),
                                 ))
                                 .child(ws_svg_btn_enabled(
@@ -1394,14 +1392,7 @@ pub fn render_winscp_dual_pane(
                                     tr("新建文件", "New File"),
                                     has_session,
                                     cx.listener(|this, _, window, cx| {
-                                        this.action_prompt =
-                                            Some(crate::files_view::FileActionPrompt {
-                                                kind: "touch",
-                                                name: String::new(),
-                                                select_all: false,
-                                            });
-                                        window.focus(&this.action_focus, cx);
-                                        cx.notify();
+                                        this.start_inline_create(false, "touch", false, window, cx);
                                     }),
                                 ))
                                 .child(ws_svg_btn_enabled(
@@ -1482,7 +1473,8 @@ pub fn render_winscp_dual_pane(
                             el.child(
                                 div()
                                     .id("ws-remote-list-wrap")
-                                    .relative()
+                                    .flex()
+                                    .flex_col()
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_hidden()
@@ -1501,8 +1493,24 @@ pub fn render_winscp_dual_pane(
                                             }
                                         }),
                                     )
+                                    .when_some(
+                                        view.inline_create.as_ref().filter(|c| !c.is_local).cloned(),
+                                        |el, create| {
+                                            el.child(crate::files_view::render_inline_create_row(
+                                                &create,
+                                                &view.create_focus,
+                                                cx,
+                                            ))
+                                        },
+                                    )
                                     .child(
-                                        uniform_list(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .child(
+                                                uniform_list(
                                             "winscp-remote-list",
                                             remote_len,
                                             cx.processor(
@@ -1579,6 +1587,7 @@ pub fn render_winscp_dual_pane(
                                                                           window,
                                                                           cx| {
                                                                         this.active_pane_is_local = false;
+                                                                        this.inline_create = None;
                                                                         window.focus(&this.panel_focus, cx);
                                                                         if ev.click_count >= 2 {
                                                                             if name_c == ".." {
@@ -1686,6 +1695,7 @@ pub fn render_winscp_dual_pane(
                                     "wsr-list-sb",
                                     &view.remote_scroll.0.borrow().base_handle.clone(),
                                 )),
+                                    ),
                             )
                         })
                         .when(bookmarks_open, |el| {

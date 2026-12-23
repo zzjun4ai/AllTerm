@@ -294,27 +294,45 @@ pub fn resolve_components(
     }
 
     // Fallback: match platform binary / archive from GitHub Release assets
-    let mut fallback = Vec::new();
+    // On Windows, prefer *-setup.exe installer first, then any .exe, then Windows .zip.
+    let mut best_match: Option<(u8, &GhAsset)> = None;
     for asset in &release.assets {
         let lower = asset.name.to_ascii_lowercase();
-        let is_target_core = lower.contains(target)
-            || (cfg!(windows) && (lower.ends_with(".exe") || (lower.contains("windows") && lower.ends_with(".zip"))));
-        if is_target_core && !lower.ends_with(".sha256") {
-            fallback.push(SelectableComponent {
-                id: "core".into(),
-                label: format!("核心桌面程序 ({})", asset.name),
-                version: release.tag_name.trim_start_matches('v').to_string(),
-                required: true,
-                checked: true,
-                url: asset.browser_download_url.clone(),
-                size_bytes: asset.size,
-                sha256: None,
-                install_subdir: None,
-            });
-            break;
+        if lower.ends_with(".sha256") || lower.ends_with(".sig") || lower.ends_with(".json") {
+            continue;
+        }
+        let priority = if cfg!(windows) && lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer")) {
+            Some(0u8)
+        } else if cfg!(windows) && lower.ends_with(".exe") {
+            Some(1u8)
+        } else if lower.contains(target) {
+            Some(2u8)
+        } else if cfg!(windows) && lower.contains("windows") && lower.ends_with(".zip") {
+            Some(3u8)
+        } else {
+            None
+        };
+        if let Some(p) = priority {
+            if best_match.is_none_or(|(best_p, _)| p < best_p) {
+                best_match = Some((p, asset));
+            }
         }
     }
-    fallback
+    if let Some((_, asset)) = best_match {
+        vec![SelectableComponent {
+            id: "core".into(),
+            label: format!("核心桌面程序 ({})", asset.name),
+            version: release.tag_name.trim_start_matches('v').to_string(),
+            required: true,
+            checked: true,
+            url: asset.browser_download_url.clone(),
+            size_bytes: asset.size,
+            sha256: None,
+            install_subdir: None,
+        }]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Stream-download an update asset with optional mirror fallback and mandatory SHA-256 verification.
@@ -385,6 +403,17 @@ pub async fn download_and_verify(
         .await
         .map_err(|e| e.to_string())?;
     Ok(actual_sha256)
+}
+
+/// Launch a downloaded installer executable (e.g., NSIS `*-setup.exe`) in a detached process.
+pub fn launch_installer(installer_path: &Path) -> Result<()> {
+    if !installer_path.exists() {
+        return Err(format!("安装程序不存在: {}", installer_path.display()));
+    }
+    std::process::Command::new(installer_path)
+        .spawn()
+        .map_err(|e| format!("启动安装程序失败: {e}"))?;
+    Ok(())
 }
 
 /// Safely replace the currently running executable, backing up the previous binary first.
@@ -547,5 +576,39 @@ mod tests {
         cfg.save(&path).unwrap();
         let loaded = UpdaterConfig::load(&path);
         assert_eq!(loaded, cfg);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prefers_setup_exe_over_zip_in_fallback() {
+        let rel = GhRelease {
+            tag_name: "v0.4.0".into(),
+            name: Some("AllTerm v0.4.0".into()),
+            body: None,
+            prerelease: false,
+            draft: false,
+            html_url: None,
+            published_at: None,
+            assets: vec![
+                GhAsset {
+                    name: "AllTerm-0.4.0-portable-windows-x64.zip".into(),
+                    browser_download_url: "https://example.com/portable.zip".into(),
+                    size: 100,
+                },
+                GhAsset {
+                    name: "checksums.json".into(),
+                    browser_download_url: "https://example.com/checksums.json".into(),
+                    size: 10,
+                },
+                GhAsset {
+                    name: "AllTerm-0.4.0-setup.exe".into(),
+                    browser_download_url: "https://example.com/AllTerm-0.4.0-setup.exe".into(),
+                    size: 200,
+                },
+            ],
+        };
+        let resolved = resolve_components(&rel, None);
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].url.ends_with("AllTerm-0.4.0-setup.exe"));
     }
 }

@@ -424,6 +424,8 @@ impl Dav {
                 let profiles = cfg.profiles;
                 let count = profiles.len();
                 let mut snapshot = Snapshot::new(profiles);
+                snapshot.groups = cfg.groups.clone();
+                snapshot.preferences = Some(cfg.preferences.clone());
                 snapshot.sftp_bookmarks = cfg.preferences.sftp_bookmarks.clone();
                 snapshot.local_bookmarks = cfg.preferences.local_bookmarks.clone();
                 snapshot.remote_bookmarks = cfg.preferences.remote_bookmarks.clone();
@@ -493,6 +495,8 @@ impl Dav {
                 let mut snapshot: Snapshot = serde_json::from_slice(&plain)
                     .map_err(|_| "远端配置不是有效的 AllTerm JSON 文件")?;
                 let restored_secrets = std::mem::take(&mut snapshot.secrets);
+                let restored_groups = std::mem::take(&mut snapshot.groups);
+                let restored_prefs = snapshot.preferences.take();
                 let restored_bookmarks = std::mem::take(&mut snapshot.sftp_bookmarks);
                 let restored_local_bookmarks = std::mem::take(&mut snapshot.local_bookmarks);
                 let restored_remote_bookmarks = std::mem::take(&mut snapshot.remote_bookmarks);
@@ -500,9 +504,9 @@ impl Dav {
                 let profiles = snapshot.validate()?;
                 let count = profiles.len();
                 let prompt_text = if restored_secrets_count > 0 {
-                    format!("用远端 {count} 个连接（含 {restored_secrets_count} 条加密密码）替换本机连接？\n原配置备份到 connections.before-webdav.json。")
+                    format!("用远端 {count} 个连接（含 {restored_secrets_count} 条加密密码）及全部应用配置替换本机配置？\n原配置备份到 connections.before-webdav.json。")
                 } else {
-                    format!("用远端 {count} 个连接替换本机连接？\n原配置备份到 connections.before-webdav.json。保存的 SSH 密码将清除；主机信任记录保留，现有会话不关闭。")
+                    format!("用远端 {count} 个连接及全部应用配置替换本机配置？\n原配置备份到 connections.before-webdav.json。保存的 SSH 密码将清除；主机信任记录保留，现有会话不关闭。")
                 };
                 if !self.confirm("恢复 WebDAV 配置", &prompt_text).await {
                     return Ok(json!({"message":"已取消恢复"}));
@@ -512,11 +516,21 @@ impl Dav {
                 } else {
                     store.restore(profiles)?;
                 }
-                if !restored_bookmarks.is_empty()
+                let has_extra = !restored_groups.is_empty()
+                    || restored_prefs.is_some()
+                    || !restored_bookmarks.is_empty()
                     || !restored_local_bookmarks.is_empty()
-                    || !restored_remote_bookmarks.is_empty()
-                {
+                    || !restored_remote_bookmarks.is_empty();
+                if has_extra {
                     let _ = store.update(|c| {
+                        if !restored_groups.is_empty() {
+                            c.groups = restored_groups;
+                        }
+                        if let Some(prefs) = restored_prefs {
+                            if let Ok(valid) = prefs.validate() {
+                                c.preferences = valid;
+                            }
+                        }
                         if !restored_bookmarks.is_empty() {
                             c.preferences.sftp_bookmarks = restored_bookmarks;
                         }
@@ -597,10 +611,17 @@ impl Dav {
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned);
 
-            let profiles = store.read().profiles;
+            let cfg = store.read();
+            let profiles = cfg.profiles;
             let count = profiles.len();
+            let mut snapshot = Snapshot::new(profiles);
+            snapshot.groups = cfg.groups;
+            snapshot.preferences = Some(cfg.preferences.clone());
+            snapshot.sftp_bookmarks = cfg.preferences.sftp_bookmarks;
+            snapshot.local_bookmarks = cfg.preferences.local_bookmarks;
+            snapshot.remote_bookmarks = cfg.preferences.remote_bookmarks;
             let mut body =
-                serde_json::to_vec_pretty(&Snapshot::new(profiles)).map_err(|e| e.to_string())?;
+                serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
             if let Some(pass) = e2ee_passphrase.filter(|p| !p.is_empty()) {
                 body = e2ee_encrypt(&body, pass)?;
             }

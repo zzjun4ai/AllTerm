@@ -1,6 +1,6 @@
 [package]
 name = "allterm-core"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "Core terminal, file transfer, tunnel, and server resource monitoring library for AllTerm"
 

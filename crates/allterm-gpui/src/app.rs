@@ -28,7 +28,8 @@ use allterm_core::store::{connection_chain, encrypt, Preferences, Profile, Proto
 use allterm_core::telemetry::current_process_memory_mb;
 use allterm_core::tunnels;
 use allterm_core::updater::{
-    apply_binary_update, download_and_verify, fetch_candidate_releases, resolve_components,
+    apply_binary_update, download_and_verify, fetch_candidate_releases, launch_installer,
+    resolve_components,
     CheckResult, GhRelease, SelectableComponent, UpdateChannel, UpdaterConfig, CURRENT_VERSION,
 };
 use allterm_core::webdav::{run_auto_upload_loop, SyncTrigger};
@@ -618,7 +619,7 @@ impl AllTermApp {
                     }
                     let (auto_poll, collecting, selected) = {
                         let mv = app.monitor_view.read(cx);
-                        (mv.auto_poll, mv.collecting, mv.selected_server_id.clone())
+                        (mv.auto_poll, !mv.collecting_ids.is_empty(), mv.selected_server_id.clone())
                     };
                     if !auto_poll || collecting {
                         return;
@@ -765,6 +766,50 @@ impl AllTermApp {
         let cfg = self.bridge.core.store.read();
         self.profiles = cfg.profiles;
         self.groups = cfg.groups;
+    }
+
+    pub fn open_monitor_section(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.section = ActiveSection::Monitor;
+        self.aux_open = false;
+        let active_ssh = self.collect_active_ssh_sessions(cx);
+        self.monitor_view.update(cx, |mv, mcx| {
+            mv.collect_all_connected(&active_ssh, mcx);
+        });
+        cx.notify();
+    }
+
+    pub fn switch_files_to_profile(
+        &mut self,
+        prof_id: &str,
+        prof_name: String,
+        sid: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|t| {
+                t.panes
+                    .iter()
+                    .any(|p| p.profile_id(cx).as_deref() == Some(prof_id))
+            })
+            .map(|t| t.id.clone())
+        {
+            self.active_tab = Some(tab_id);
+        }
+        self.files_view.update(cx, |fv, fcx| {
+            fv.sync_remote_host_key(prof_name);
+            if fv.session_id.as_deref() != Some(sid.as_str()) {
+                fv.history_back.clear();
+                fv.history_forward.clear();
+                fv.session_id = Some(sid.clone());
+            }
+            fv.inline_create = None;
+            fv.inline_rename = None;
+            fv.context_menu = None;
+            fv.load_dir(sid, ".".into(), fcx);
+        });
     }
 
     pub fn create_group(&mut self, cx: &mut Context<Self>) {
@@ -942,6 +987,7 @@ impl AllTermApp {
 
         self.bridge.spawn_tokio(async move {
             let res: Result<String, String> = async {
+                let mut launched_installer = false;
                 for comp in selected {
                     let fname = comp
                         .url
@@ -960,11 +1006,29 @@ impl AllTermApp {
                         },
                     )
                     .await?;
-                    if comp.id == "core" && fname.to_ascii_lowercase().ends_with(".exe") {
-                        apply_binary_update(&dest, &backup)?;
+                    let lower = fname.to_ascii_lowercase();
+                    if comp.id == "core" && lower.ends_with(".exe") {
+                        if lower.contains("setup") || lower.contains("installer") {
+                            launch_installer(&dest)?;
+                            launched_installer = true;
+                        } else {
+                            apply_binary_update(&dest, &backup)?;
+                        }
                     }
                 }
-                Ok(tr("更新包已下载并校验完成，重启 AllTerm 即可生效", "Update verified. Restart AllTerm to apply.").to_string())
+                if launched_installer {
+                    Ok(tr(
+                        "安装程序已下载并自动启动，请按提示完成更新",
+                        "Installer downloaded and launched. Follow the wizard to finish updating.",
+                    )
+                    .to_string())
+                } else {
+                    Ok(tr(
+                        "更新包已下载并校验完成，重启 AllTerm 即可生效",
+                        "Update verified. Restart AllTerm to apply.",
+                    )
+                    .to_string())
+                }
             }
             .await;
             let _ = done_tx.send(res);
@@ -1548,13 +1612,12 @@ impl AllTermApp {
                         },
                         move |pid_opt, _, app_cx| {
                             app_for_full.update(app_cx, |app, acx| {
-                                app.section = ActiveSection::Monitor;
                                 if let Some(pid) = pid_opt.clone() {
                                     app.monitor_view.update(acx, |mv, _| {
                                         mv.selected_server_id = Some(pid);
                                     });
                                 }
-                                acx.notify();
+                                app.open_monitor_section(acx);
                             });
                         },
                         window,
@@ -2067,9 +2130,7 @@ impl AllTermApp {
                     return;
                 }
                 "2" | "@" => {
-                    self.section = ActiveSection::Monitor;
-                    self.aux_open = false;
-                    cx.notify();
+                    self.open_monitor_section(cx);
                     return;
                 }
                 "3" | "#" => {
@@ -2544,7 +2605,7 @@ impl Render for AllTermApp {
         let ui_fs = theme::ui_font_px();
         let ui_sm = theme::ui_font_sm_px();
         let rail_w = 52.0_f32;
-        let single_click_open = prefs.single_click_connect;
+        let _ = prefs.single_click_connect;
         let aux_right = prefs.aux_panel_position != "bottom";
 
         let app_entity = cx.entity().clone();
@@ -3264,13 +3325,73 @@ impl Render for AllTermApp {
                                                                     this.selected_profile_id = Some(prof_id_sel.clone());
                                                                     this.active_input = ActiveInputField::None;
                                                                     window.focus(&this.focus_handle, cx);
-                                                                    if single_click_open || ev.click_count >= 2 {
-                                                                        this.connect_profile(
-                                                                            prof_conn.clone(),
-                                                                            false,
-                                                                            cx,
-                                                                        );
+                                                                    let active_ssh_now = this.collect_active_ssh_sessions(cx);
+                                                                    let connected_sid = active_ssh_now.get(&prof_id_sel).cloned();
+                                                                    if ev.click_count >= 2 {
+                                                                        if this.section == ActiveSection::Workspace || connected_sid.is_none() {
+                                                                            this.connect_profile(prof_conn.clone(), false, cx);
+                                                                        } else {
+                                                                            match this.section {
+                                                                                ActiveSection::Files => {
+                                                                                    if let Some(sid) = connected_sid {
+                                                                                        this.switch_files_to_profile(
+                                                                                            &prof_id_sel,
+                                                                                            prof_conn.name.clone(),
+                                                                                            sid,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                                ActiveSection::Monitor => {
+                                                                                    let pid = prof_id_sel.clone();
+                                                                                    this.monitor_view.update(cx, |mv, mcx| {
+                                                                                        mv.selected_server_id = Some(pid.clone());
+                                                                                        if let Some(sid) = connected_sid {
+                                                                                            if !mv.is_collecting(&pid) {
+                                                                                                mv.trigger_collect(pid, Some(sid), mcx);
+                                                                                            }
+                                                                                        }
+                                                                                        mcx.notify();
+                                                                                    });
+                                                                                }
+                                                                                _ => {}
+                                                                            }
+                                                                            cx.notify();
+                                                                        }
                                                                     } else {
+                                                                        match this.section {
+                                                                            ActiveSection::Workspace => {
+                                                                                if let Some(tab_id) = this.tabs.iter().find(|t| {
+                                                                                    t.panes.iter().any(|p| p.profile_id(cx).as_deref() == Some(prof_id_sel.as_str()))
+                                                                                }).map(|t| t.id.clone()) {
+                                                                                    this.active_tab = Some(tab_id);
+                                                                                }
+                                                                            }
+                                                                            ActiveSection::Files => {
+                                                                                if let Some(sid) = connected_sid {
+                                                                                    this.switch_files_to_profile(
+                                                                                        &prof_id_sel,
+                                                                                        prof_conn.name.clone(),
+                                                                                        sid,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                            ActiveSection::Monitor => {
+                                                                                let pid = prof_id_sel.clone();
+                                                                                this.monitor_view.update(cx, |mv, mcx| {
+                                                                                    mv.selected_server_id = Some(pid.clone());
+                                                                                    let has_sample = mv.bridge.core.monitor.latest(&pid).is_some();
+                                                                                    if !has_sample {
+                                                                                        if let Some(sid) = connected_sid {
+                                                                                            mv.trigger_collect(pid, Some(sid), mcx);
+                                                                                        }
+                                                                                    }
+                                                                                    mcx.notify();
+                                                                                });
+                                                                            }
+                                                                            ActiveSection::Settings => {}
+                                                                        }
                                                                         cx.notify();
                                                                     }
                                                                 }),
@@ -5775,6 +5896,13 @@ impl Render for AllTermApp {
                                                                         match res {
                                                                             Ok(v) => {
                                                                                 app.reload_profiles();
+                                                                                let restored_prefs = app.bridge.core.store.read().preferences;
+                                                                                theme::apply_preferences(&restored_prefs);
+                                                                                app.bridge.core.transfers.set_concurrency(restored_prefs.transfer_concurrency as usize);
+                                                                                app.bridge.core.transfers.set_conflict_policy(&restored_prefs.sftp_conflict_policy);
+                                                                                app.sidebar_width = restored_prefs.sidebar_width as f32;
+                                                                                app.sidebar_collapsed = restored_prefs.sidebar_collapsed;
+                                                                                app.files_view.update(cx, |fv, fcx| fv.sync_from_preferences(fcx));
                                                                                 app.webdav_status = Some(v["message"].as_str().unwrap_or("已恢复").to_string());
                                                                             }
                                                                             Err(e) => app.webdav_status = Some(e),

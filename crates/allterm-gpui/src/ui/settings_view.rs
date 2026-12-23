@@ -271,28 +271,6 @@ pub fn render_settings_page(
                                                 this.update_preferences(|p| p.show_rail_labels = false, cx);
                                             }),
                                         ),
-                                    ))
-                                    .child(setting_row(
-                                        tr("连接打开方式", "Open Connection"),
-                                        div()
-                                            .flex()
-                                            .gap(px(6.0))
-                                            .child(setting_pill(
-                                                "sp-open-dbl",
-                                                tr("双击 / Enter", "Double-Click"),
-                                                !prefs.single_click_connect,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.update_preferences(|p| p.single_click_connect = false, cx);
-                                                }),
-                                            ))
-                                            .child(setting_pill(
-                                                "sp-open-sgl",
-                                                tr("单击直接打开", "Single-Click"),
-                                                prefs.single_click_connect,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.update_preferences(|p| p.single_click_connect = true, cx);
-                                                }),
-                                            )),
                                     )),
                             ))
                             .child(section_block(

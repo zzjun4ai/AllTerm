@@ -93,10 +93,7 @@ pub fn render_left_rail(
                 show_label: prefs.show_rail_labels,
             },
             cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                this.section = ActiveSection::Monitor;
-                this.aux_open = false;
-                cx.notify();
+                this.open_monitor_section(cx);
             }),
         ))
         .child(rail_icon_btn(

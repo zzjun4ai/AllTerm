@@ -115,6 +115,15 @@ pub struct InlineRenameState {
 }
 
 #[derive(Clone, Debug)]
+pub struct InlineCreateState {
+    pub is_local: bool,
+    pub kind: &'static str,
+    pub is_dir: bool,
+    pub draft: String,
+    pub select_all: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct FilePropertiesModal {
     pub is_local: bool,
     pub name: String,
@@ -281,6 +290,8 @@ pub struct FilesView {
     pub action_focus: FocusHandle,
     pub inline_rename: Option<InlineRenameState>,
     pub rename_focus: FocusHandle,
+    pub inline_create: Option<InlineCreateState>,
+    pub create_focus: FocusHandle,
     pub history_back: Vec<String>,
     pub history_forward: Vec<String>,
     pub bookmarks: Vec<String>,
@@ -379,6 +390,8 @@ impl FilesView {
             action_focus: cx.focus_handle(),
             inline_rename: None,
             rename_focus: cx.focus_handle(),
+            inline_create: None,
+            create_focus: cx.focus_handle(),
             history_back: Vec::new(),
             history_forward: Vec::new(),
             bookmarks,
@@ -437,18 +450,13 @@ impl FilesView {
             return;
         }
         self.remote_host_key = host_key.clone();
+        self.bookmarks_open = false;
         let prefs = self.bridge.core.store.read().preferences;
         self.bookmarks = prefs
             .remote_bookmarks
             .get(&host_key)
             .cloned()
-            .unwrap_or_else(|| {
-                if prefs.sftp_bookmarks.is_empty() {
-                    vec!["/".into(), ".".into()]
-                } else {
-                    prefs.sftp_bookmarks.clone()
-                }
-            });
+            .unwrap_or_else(|| vec!["/".into(), ".".into()]);
     }
 
     pub fn visible_remote_entries(&self) -> Vec<Item> {
@@ -519,6 +527,7 @@ impl FilesView {
         self.bookmarks_open = false;
         self.new_menu_open = false;
         self.inline_rename = None;
+        self.inline_create = None;
         self.load_dir(session_id, target, cx);
     }
 
@@ -583,9 +592,10 @@ impl FilesView {
         let next = self.bookmarks.clone();
         let host_key = self.remote_host_key.clone();
         let _ = self.bridge.core.store.update(|c| {
-            c.preferences.sftp_bookmarks = next.clone();
             if !host_key.is_empty() {
                 c.preferences.remote_bookmarks.insert(host_key, next);
+            } else {
+                c.preferences.sftp_bookmarks = next;
             }
             Ok(())
         });
@@ -821,8 +831,43 @@ impl FilesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.inline_rename.is_some()
-            || self.action_prompt.is_some()
+        if let Some(c) = self.inline_create.as_mut() {
+            let ks = &ev.keystroke;
+            if ks.key == "escape" {
+                self.inline_create = None;
+                cx.notify();
+            } else if ks.key == "enter" {
+                self.commit_inline_create(cx);
+            } else if crate::clipboard::handle_single_line_key_with_selection(
+                &mut c.draft,
+                &mut c.select_all,
+                ks,
+                false,
+            ) {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(r) = self.inline_rename.as_mut() {
+            let ks = &ev.keystroke;
+            if ks.key == "escape" {
+                self.inline_rename = None;
+                cx.notify();
+            } else if ks.key == "enter" {
+                self.commit_inline_rename(cx);
+            } else if crate::clipboard::handle_single_line_key_with_selection(
+                &mut r.draft,
+                &mut r.select_all,
+                ks,
+                false,
+            ) {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.action_prompt.is_some()
             || self.props_modal.is_some()
             || self.editor.is_some()
             || self.filter_open
@@ -895,6 +940,7 @@ impl FilesView {
         }
         self.local_roots_open = false;
         self.inline_rename = None;
+        self.inline_create = None;
         self.load_local_dir(dir, cx);
     }
 
@@ -957,6 +1003,7 @@ impl FilesView {
         }
         self.context_menu = None;
         self.action_prompt = None;
+        self.inline_create = None;
         self.inline_rename = Some(InlineRenameState {
             is_local,
             original_name: name.clone(),
@@ -965,6 +1012,50 @@ impl FilesView {
         });
         window.focus(&self.rename_focus, cx);
         cx.notify();
+    }
+
+    pub fn start_inline_create(
+        &mut self,
+        is_local: bool,
+        kind: &'static str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.action_prompt = None;
+        self.inline_rename = None;
+        self.new_menu_open = false;
+        let default_name = if is_dir {
+            tr("新建文件夹", "New Folder")
+        } else {
+            tr("新建文件.txt", "New File.txt")
+        };
+        self.inline_create = Some(InlineCreateState {
+            is_local,
+            kind,
+            is_dir,
+            draft: default_name.to_string(),
+            select_all: true,
+        });
+        window.focus(&self.create_focus, cx);
+        cx.notify();
+    }
+
+    pub fn commit_inline_create(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.inline_create.take() else {
+            return;
+        };
+        let next = state.draft.trim().to_string();
+        if next.is_empty() {
+            cx.notify();
+            return;
+        }
+        if state.is_local {
+            self.run_local_action(state.kind, next, cx);
+        } else {
+            self.run_file_action(state.kind, next, cx);
+        }
     }
 
     pub fn commit_inline_rename(&mut self, cx: &mut Context<Self>) {
@@ -2450,19 +2541,27 @@ pub fn render_files_panel(
                     .text_xs()
                     .child(toolbar_btn(tr("新建文件夹", "New Folder"), |this, cx| {
                         this.new_menu_open = false;
-                        this.action_prompt = Some(FileActionPrompt {
+                        this.inline_rename = None;
+                        this.action_prompt = None;
+                        this.inline_create = Some(InlineCreateState {
+                            is_local: false,
                             kind: "mkdir",
-                            name: String::new(),
-                            select_all: false,
+                            is_dir: true,
+                            draft: tr("新建文件夹", "New Folder").to_string(),
+                            select_all: true,
                         });
                         cx.notify();
                     }, cx))
                     .child(toolbar_btn(tr("新建文件", "New File"), |this, cx| {
                         this.new_menu_open = false;
-                        this.action_prompt = Some(FileActionPrompt {
+                        this.inline_rename = None;
+                        this.action_prompt = None;
+                        this.inline_create = Some(InlineCreateState {
+                            is_local: false,
                             kind: "touch",
-                            name: String::new(),
-                            select_all: false,
+                            is_dir: false,
+                            draft: tr("新建文件.txt", "New File.txt").to_string(),
+                            select_all: true,
                         });
                         cx.notify();
                     }, cx)),
@@ -2602,11 +2701,25 @@ pub fn render_files_panel(
                 )
                 .child(
                     div()
-                        .relative()
+                        .flex()
+                        .flex_col()
                         .flex_1()
+                        .min_h_0()
                         .w_full()
+                        .when_some(
+                            view.inline_create.as_ref().filter(|c| !c.is_local).cloned(),
+                            |el, create| {
+                                el.child(render_inline_create_row(&create, &view.create_focus, cx))
+                            },
+                        )
                         .child(
-                            uniform_list(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    uniform_list(
                                 "remote-files-list",
                                 entries_len,
                                 cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
@@ -2718,6 +2831,7 @@ pub fn render_files_panel(
                         "panel-files-sb",
                         &view.panel_scroll.0.borrow().base_handle.clone(),
                     )),
+                        ),
                 ),
         )
         .when(view.queue_open, |el| {
@@ -3146,13 +3260,13 @@ pub fn render_file_context_menu(
                         tr("新建文件夹", "New Folder"),
                         theme::text_primary(),
                         Box::new(move |this, window, cx| {
-                            this.action_prompt = Some(FileActionPrompt {
-                                kind: if is_local { "local_mkdir" } else { "mkdir" },
-                                name: String::new(),
-                                select_all: false,
-                            });
-                            window.focus(&this.action_focus, cx);
-                            cx.notify();
+                            this.start_inline_create(
+                                is_local,
+                                if is_local { "local_mkdir" } else { "mkdir" },
+                                true,
+                                window,
+                                cx,
+                            );
                         }),
                         cx,
                     ))
@@ -3163,13 +3277,7 @@ pub fn render_file_context_menu(
                             tr("新建目录并进入", "Create & Enter"),
                             theme::text_primary(),
                             Box::new(|this, window, cx| {
-                                this.action_prompt = Some(FileActionPrompt {
-                                    kind: "mkdir_enter",
-                                    name: String::new(),
-                                    select_all: false,
-                                });
-                                window.focus(&this.action_focus, cx);
-                                cx.notify();
+                                this.start_inline_create(false, "mkdir_enter", true, window, cx);
                             }),
                             cx,
                         ))
@@ -3180,13 +3288,13 @@ pub fn render_file_context_menu(
                         tr("新建文件", "New File"),
                         theme::text_primary(),
                         Box::new(move |this, window, cx| {
-                            this.action_prompt = Some(FileActionPrompt {
-                                kind: if is_local { "local_touch" } else { "touch" },
-                                name: String::new(),
-                                select_all: false,
-                            });
-                            window.focus(&this.action_focus, cx);
-                            cx.notify();
+                            this.start_inline_create(
+                                is_local,
+                                if is_local { "local_touch" } else { "touch" },
+                                false,
+                                window,
+                                cx,
+                            );
                         }),
                         cx,
                     ))
@@ -3329,13 +3437,7 @@ pub fn render_file_context_menu(
                         tr("创建目录", "New Folder"),
                         theme::text_primary(),
                         Box::new(|this, window, cx| {
-                            this.action_prompt = Some(FileActionPrompt {
-                                kind: "mkdir",
-                                name: String::new(),
-                                select_all: false,
-                            });
-                            window.focus(&this.action_focus, cx);
-                            cx.notify();
+                            this.start_inline_create(false, "mkdir", true, window, cx);
                         }),
                         cx,
                     ))
@@ -3345,13 +3447,7 @@ pub fn render_file_context_menu(
                         tr("创建目录并进入", "Create & Enter"),
                         theme::text_primary(),
                         Box::new(|this, window, cx| {
-                            this.action_prompt = Some(FileActionPrompt {
-                                kind: "mkdir_enter",
-                                name: String::new(),
-                                select_all: false,
-                            });
-                            window.focus(&this.action_focus, cx);
-                            cx.notify();
+                            this.start_inline_create(false, "mkdir_enter", true, window, cx);
                         }),
                         cx,
                     ))
@@ -3361,13 +3457,7 @@ pub fn render_file_context_menu(
                         tr("创建新文件", "New File"),
                         theme::text_primary(),
                         Box::new(|this, window, cx| {
-                            this.action_prompt = Some(FileActionPrompt {
-                                kind: "touch",
-                                name: String::new(),
-                                select_all: false,
-                            });
-                            window.focus(&this.action_focus, cx);
-                            cx.notify();
+                            this.start_inline_create(false, "touch", false, window, cx);
                         }),
                         cx,
                     ))
@@ -3469,13 +3559,7 @@ pub fn render_file_context_menu(
                         tr("创建目录", "New Folder"),
                         theme::text_primary(),
                         Box::new(|this, window, cx| {
-                            this.action_prompt = Some(FileActionPrompt {
-                                kind: "local_mkdir",
-                                name: String::new(),
-                                select_all: false,
-                            });
-                            window.focus(&this.action_focus, cx);
-                            cx.notify();
+                            this.start_inline_create(true, "local_mkdir", true, window, cx);
                         }),
                         cx,
                     ))
@@ -3485,13 +3569,7 @@ pub fn render_file_context_menu(
                         tr("创建新文件", "New File"),
                         theme::text_primary(),
                         Box::new(|this, window, cx| {
-                            this.action_prompt = Some(FileActionPrompt {
-                                kind: "local_touch",
-                                name: String::new(),
-                                select_all: false,
-                            });
-                            window.focus(&this.action_focus, cx);
-                            cx.notify();
+                            this.start_inline_create(true, "local_touch", false, window, cx);
                         }),
                         cx,
                     ))
@@ -3691,6 +3769,135 @@ pub fn render_delete_confirm_modal(
                                     }),
                                 ),
                         ),
+                ),
+        )
+}
+
+pub fn render_inline_create_row(
+    create: &InlineCreateState,
+    focus: &FocusHandle,
+    cx: &mut Context<FilesView>,
+) -> impl IntoElement {
+    let draft = create.draft.clone();
+    let sel_all = create.select_all;
+    let is_dir = create.is_dir;
+    div()
+        .id("inline-create-row")
+        .w_full()
+        .h(px(28.0))
+        .flex_shrink_0()
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .bg(theme::accent_subtle())
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .child(if is_dir { "📁" } else { "📄" })
+        .child(
+            div()
+                .id("inline-create-input")
+                .track_focus(focus)
+                .flex_1()
+                .min_w_0()
+                .h(px(20.0))
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .bg(theme::bg_base())
+                .border_1()
+                .border_color(theme::accent_mint())
+                .flex()
+                .items_center()
+                .gap(px(1.0))
+                .text_size(px(12.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.create_focus, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    let Some(c) = this.inline_create.as_mut() else {
+                        return;
+                    };
+                    let ks = &ev.keystroke;
+                    if ks.key == "escape" {
+                        this.inline_create = None;
+                        cx.notify();
+                    } else if ks.key == "enter" {
+                        this.commit_inline_create(cx);
+                    } else if crate::clipboard::handle_single_line_key_with_selection(
+                        &mut c.draft,
+                        &mut c.select_all,
+                        ks,
+                        false,
+                    ) {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .when(!draft.is_empty(), |el| {
+                    if sel_all {
+                        el.child(
+                            div()
+                                .px(px(2.0))
+                                .rounded(px(2.0))
+                                .bg(theme::accent_subtle())
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(draft),
+                        )
+                    } else {
+                        el.child(div().text_color(theme::text_primary()).truncate().child(draft))
+                    }
+                })
+                .child(crate::ui::widgets::input_caret()),
+        )
+        .child(
+            div()
+                .id("inline-create-ok")
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .bg(theme::accent_mint())
+                .text_size(px(11.0))
+                .text_color(theme::bg_base())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child("✓")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.commit_inline_create(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .id("inline-create-cancel")
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .bg(theme::bg_elevated())
+                .hover(|s| s.bg(theme::bg_hover()))
+                .text_size(px(11.0))
+                .text_color(theme::text_secondary())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child("✕")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.inline_create = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
                 ),
         )
 }
@@ -4591,5 +4798,20 @@ mod tests {
     fn format_unix_time_handles_epoch_and_date() {
         assert_eq!(format_unix_time(0), "-");
         assert_eq!(format_unix_time(1700000000), "2023/11/14 22:13:20");
+    }
+
+    #[test]
+    fn remote_bookmarks_isolated_per_server() {
+        let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        map.insert("server-a".into(), vec!["/data/a".into()]);
+        map.insert("server-b".into(), vec!["/opt/b".into()]);
+        let resolve = |host_key: &str| -> Vec<String> {
+            map.get(host_key)
+                .cloned()
+                .unwrap_or_else(|| vec!["/".into(), ".".into()])
+        };
+        assert_eq!(resolve("server-a"), vec!["/data/a".to_string()]);
+        assert_eq!(resolve("server-b"), vec!["/opt/b".to_string()]);
+        assert_eq!(resolve("server-c"), vec!["/".to_string(), ".".to_string()]);
     }
 }

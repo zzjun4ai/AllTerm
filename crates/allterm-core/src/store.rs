@@ -642,6 +642,10 @@ pub struct Snapshot {
     pub format: String,
     pub version: u32,
     pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<Preferences>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub secrets: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -665,6 +669,8 @@ impl Snapshot {
                 1
             },
             profiles,
+            groups: Vec::new(),
+            preferences: None,
             secrets: HashMap::new(),
             sftp_bookmarks: Vec::new(),
             local_bookmarks: Vec::new(),
