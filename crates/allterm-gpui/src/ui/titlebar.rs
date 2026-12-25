@@ -1,4 +1,4 @@
-use crate::app::{ActiveInputField, ActiveSection, AllTermApp};
+use crate::app::{ActiveInputField, ActiveSection, AllTermApp, DragGhost, DraggedTab};
 use crate::i18n::tr;
 use crate::icons::{icon, Icon};
 use crate::terminal::{OpenCredentials, SessionStatus};
@@ -78,6 +78,7 @@ pub fn render_left_rail(
             },
             cx.listener(|this, _, _, cx| {
                 this.context_menu = None;
+                this.sidebar_host_focused = false;
                 this.section = ActiveSection::Workspace;
                 cx.notify();
             }),
@@ -280,6 +281,7 @@ pub fn render_top_bar(
                         .overflow_x_scroll()
                         .children(app.tabs.iter().map(|t| {
                             let tid = t.id.clone();
+                            let tid_drop = t.id.clone();
                             let tid_close = t.id.clone();
                             let is_active = app.active_tab.as_deref() == Some(&t.id);
                             let first_pane = t.panes.first();
@@ -292,6 +294,7 @@ pub fn render_top_bar(
                                 .map(|p| p.name(cx))
                                 .collect::<Vec<_>>()
                                 .join(" / ");
+                            let title_drag = title.clone();
                             let first_sid = first_pane.map(|p| p.session_id(cx));
                             div()
                                 .id(SharedString::from(format!("tab-{}", t.id)))
@@ -311,6 +314,25 @@ pub fn render_top_bar(
                                 })
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .active(|s| s.bg(theme::bg_active()))
+                                .on_drag(
+                                    DraggedTab {
+                                        tab_id: tid.clone(),
+                                        label: title_drag,
+                                    },
+                                    |drag, _, _, cx| {
+                                        cx.new(|_| DragGhost {
+                                            label: drag.label.clone(),
+                                        })
+                                    },
+                                )
+                                .drag_over::<DraggedTab>(|s, _, _, _| {
+                                    s.border_l_2().border_color(theme::accent_mint())
+                                })
+                                .on_drop::<DraggedTab>(cx.listener(
+                                    move |this, dragged: &DraggedTab, _, cx| {
+                                        this.reorder_tab(&dragged.tab_id, &tid_drop, cx);
+                                    },
+                                ))
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
@@ -337,6 +359,7 @@ pub fn render_top_bar(
                                         }
                                         this.active_tab = Some(tid.clone());
                                         this.active_input = ActiveInputField::None;
+                                        this.sidebar_host_focused = false;
                                         if let Some(sid) = first_sid.clone() {
                                             this.focused_pane = Some(sid.clone());
                                             this.pending_focus_pane = Some(sid);
@@ -428,7 +451,9 @@ pub fn render_top_bar(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.launch_session(None, OpenCredentials::default(), true, cx);
+                                    this.split_picker_open = true;
+                                    this.context_menu = None;
+                                    cx.notify();
                                 }),
                             ),
                     )

@@ -115,8 +115,14 @@ pub struct DraggedProfile {
     pub name: String,
 }
 
-struct DragGhost {
-    label: String,
+#[derive(Clone)]
+pub struct DraggedTab {
+    pub tab_id: String,
+    pub label: String,
+}
+
+pub(crate) struct DragGhost {
+    pub(crate) label: String,
 }
 
 impl Render for DragGhost {
@@ -252,6 +258,13 @@ impl PaneItem {
         }
     }
 
+    pub fn is_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        match self {
+            Self::Terminal(e) => e.read(cx).focus_handle.is_focused(window),
+            _ => false,
+        }
+    }
+
     pub fn sync_rdp_visibility(&self, visible: bool, cx: &gpui::App) {
         if let Self::Rdp(e) = self {
             e.read(cx).sync_visibility(visible);
@@ -363,6 +376,8 @@ pub struct AllTermApp {
     pub rename_tab_modal: Option<(String, String)>,
     pub session_log_modal: Option<(String, String)>,
     pub confirm_prompt: Option<ConfirmPrompt>,
+    pub split_picker_open: bool,
+    pub sidebar_host_focused: bool,
     pub palette_selected_idx: usize,
     pub remote_tools: RemoteToolsState,
     pub sidebar_scroll: gpui::ScrollHandle,
@@ -681,6 +696,8 @@ impl AllTermApp {
             rename_tab_modal: None,
             session_log_modal: None,
             confirm_prompt: None,
+            split_picker_open: false,
+            sidebar_host_focused: false,
             palette_selected_idx: 0,
             remote_tools: RemoteToolsState::default(),
             sidebar_scroll: gpui::ScrollHandle::new(),
@@ -1948,6 +1965,92 @@ impl AllTermApp {
         cx.notify();
     }
 
+    pub fn reorder_tab(&mut self, dragged_id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == dragged_id) else {
+            return;
+        };
+        let Some(to_idx) = self.tabs.iter().position(|t| t.id == target_id) else {
+            return;
+        };
+        let tab = self.tabs.remove(from_idx);
+        let insert_idx = to_idx.min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        cx.notify();
+    }
+
+    pub fn split_tab_into_active(
+        &mut self,
+        dragged_id: &str,
+        target_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged_id == target_tab_id {
+            return;
+        }
+        let Some(src_idx) = self.tabs.iter().position(|t| t.id == dragged_id) else {
+            return;
+        };
+        let Some(dst_idx) = self.tabs.iter().position(|t| t.id == target_tab_id) else {
+            return;
+        };
+        if self.tabs[src_idx].panes.len() + self.tabs[dst_idx].panes.len() > 3 {
+            self.show_toast(tr("单个标签最多支持 3 个分屏窗格", "Max 3 split panes per tab"), cx);
+            return;
+        }
+        let src_tab = self.tabs.remove(src_idx);
+        let first_moved_sid = src_tab.panes.first().map(|p| p.session_id(cx));
+        if let Some(dst_tab) = self.tabs.iter_mut().find(|t| t.id == target_tab_id) {
+            dst_tab.panes.extend(src_tab.panes);
+            self.active_tab = Some(dst_tab.id.clone());
+            self.sidebar_host_focused = false;
+            if let Some(sid) = first_moved_sid {
+                self.focused_pane = Some(sid.clone());
+                self.pending_focus_pane = Some(sid);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn detach_pane_to_new_tab(
+        &mut self,
+        tab_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        if self.tabs[src_idx].panes.len() <= 1 {
+            return;
+        }
+        let Some(pane_idx) = self.tabs[src_idx]
+            .panes
+            .iter()
+            .position(|p| p.session_id(cx) == session_id)
+        else {
+            return;
+        };
+        let pane = self.tabs[src_idx].panes.remove(pane_idx);
+        let sid = pane.session_id(cx);
+        let new_tab_id = Uuid::new_v4().to_string();
+        let insert_idx = (src_idx + 1).min(self.tabs.len());
+        self.tabs.insert(
+            insert_idx,
+            TabGroup {
+                id: new_tab_id.clone(),
+                panes: vec![pane],
+            },
+        );
+        self.active_tab = Some(new_tab_id);
+        self.focused_pane = Some(sid.clone());
+        self.pending_focus_pane = Some(sid);
+        self.sidebar_host_focused = false;
+        cx.notify();
+    }
+
     fn save_connection_form(&mut self, connect_after: bool, cx: &mut Context<Self>) {
         let Some(form) = self.conn_form.as_mut() else {
             return;
@@ -2288,6 +2391,8 @@ impl AllTermApp {
                 return;
             }
             self.palette_open = false;
+            self.split_picker_open = false;
+            self.sidebar_host_focused = false;
             self.auth_prompt = None;
             self.conn_form = None;
             self.settings_open = false;
@@ -2502,8 +2607,20 @@ impl Render for AllTermApp {
             || self.auth_prompt.is_some()
             || self.conn_form.is_some()
             || self.tunnels_session.is_some()
+            || self.split_picker_open
             || editor_open
             || self.section == ActiveSection::Monitor;
+        let fv_typing = {
+            let fv = self.files_view.read(cx);
+            self.aux_open
+                && self.aux_tab == AuxTab::Files
+                && (fv.inline_rename.is_some()
+                    || fv.inline_create.is_some()
+                    || fv.action_prompt.is_some()
+                    || fv.filter_open
+                    || fv.props_modal.is_some())
+        };
+        let _ = self.sidebar_host_focused;
         if !any_modal {
             if let Some(target_sid) = self.pending_focus_pane.take() {
                 if let Some(pane) = self
@@ -2513,6 +2630,31 @@ impl Render for AllTermApp {
                     .find(|p| p.session_id(cx) == target_sid)
                 {
                     pane.focus_pane(window, cx);
+                }
+            } else if self.section == ActiveSection::Workspace
+                && self.active_input == ActiveInputField::None
+                && !fv_typing
+                && self.context_menu.is_none()
+                && self.pane_menu_open.is_none()
+                && self.confirm_prompt.is_none()
+                && self.rename_tab_modal.is_none()
+                && self.session_log_modal.is_none()
+                && !self.new_group_open
+            {
+                if let Some(pane) = self
+                    .active_tab
+                    .as_ref()
+                    .and_then(|aid| self.tabs.iter().find(|t| &t.id == aid))
+                    .and_then(|tab| {
+                        self.focused_pane
+                            .as_ref()
+                            .and_then(|fid| tab.panes.iter().find(|p| p.session_id(cx) == *fid))
+                            .or_else(|| tab.panes.first())
+                    })
+                {
+                    if !pane.is_focused(window, cx) {
+                        pane.focus_pane(window, cx);
+                    }
                 }
             }
         }
@@ -3324,6 +3466,7 @@ impl Render for AllTermApp {
                                                                     this.context_menu = None;
                                                                     this.selected_profile_id = Some(prof_id_sel.clone());
                                                                     this.active_input = ActiveInputField::None;
+                                                                    this.sidebar_host_focused = this.section == ActiveSection::Workspace;
                                                                     window.focus(&this.focus_handle, cx);
                                                                     let active_ssh_now = this.collect_active_ssh_sessions(cx);
                                                                     let connected_sid = active_ssh_now.get(&prof_id_sel).cloned();
@@ -3822,13 +3965,27 @@ impl Render for AllTermApp {
                                                 }
                                                 Some(tab) => {
                                                     let tid = tab.id.clone();
+                                                    let tid_drop_zone = tid.clone();
                                                     let multi_pane = tab.panes.len() > 1;
                                                     div()
+                                                        .id("workspace-panes-drop")
                                                         .flex_1()
                                                         .flex()
                                                         .min_h_0()
                                                         .gap(px(if multi_pane { 2.0 } else { 0.0 }))
                                                         .bg(theme::border_subtle())
+                                                        .drag_over::<DraggedTab>(|s, _, _, _| {
+                                                            s.border_2().border_color(theme::accent_mint())
+                                                        })
+                                                        .on_drop::<DraggedTab>(cx.listener(
+                                                            move |this, dragged: &DraggedTab, _, cx| {
+                                                                this.split_tab_into_active(
+                                                                    &dragged.tab_id,
+                                                                    &tid_drop_zone,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
                                                         .children(tab.panes.iter().map(|pane| {
                                                             let sid = pane.session_id(cx);
                                                             let pname = pane.name(cx);
@@ -4047,6 +4204,32 @@ impl Render for AllTermApp {
                                                                                                 cx.notify();
                                                                                             }),
                                                                                         )
+                                                                                })
+                                                                                .when(multi_pane, |el| {
+                                                                                    let tid_det = tid_c.clone();
+                                                                                    let sid_det = sid_c.clone();
+                                                                                    el.child(
+                                                                                        div()
+                                                                                            .id(SharedString::from(format!("pane-detach-{sid}")))
+                                                                                            .w(px(22.0))
+                                                                                            .h(px(22.0))
+                                                                                            .rounded(px(4.0))
+                                                                                            .hover(|s| s.bg(theme::bg_hover()))
+                                                                                            .active(|s| s.bg(theme::bg_active()))
+                                                                                            .cursor_pointer()
+                                                                                            .flex()
+                                                                                            .items_center()
+                                                                                            .justify_center()
+                                                                                            .tooltip(tip(tr("独立为新标签", "Detach to new tab")))
+                                                                                            .child(icon(Icon::ExternalLink, 11.0, theme::text_muted()))
+                                                                                            .on_mouse_down(
+                                                                                                MouseButton::Left,
+                                                                                                cx.listener(move |this, _, _, cx| {
+                                                                                                    cx.stop_propagation();
+                                                                                                    this.detach_pane_to_new_tab(&tid_det, &sid_det, cx);
+                                                                                                }),
+                                                                                            ),
+                                                                                    )
                                                                                 })
                                                                                 .child(
                                                                                     div()
@@ -6831,6 +7014,164 @@ impl Render for AllTermApp {
                                         ),
                                 ),
                         ),
+                ))
+            })
+            // Split Pane Device Picker Modal (Fixed 440x440)
+            .when(self.split_picker_open, |el| {
+                let profiles_snap = self.profiles.clone();
+                let local_shells_snap = self.local_shells.clone();
+                let status_snap = profile_statuses.clone();
+                el.child(modal_backdrop_sized(
+                    tr("选择分屏设备", "Choose Device to Split"),
+                    440.0,
+                    Some(440.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.split_picker_open = false;
+                        cx.notify();
+                    }),
+                    div()
+                        .id("split-picker-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .child(tr("远程连接", "Remote Connections")),
+                        )
+                        .when(profiles_snap.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::bg_base())
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(tr("暂无已保存的远程连接", "No saved remote connections")),
+                            )
+                        })
+                        .children(profiles_snap.into_iter().map(|prof| {
+                            let prof_go = prof.clone();
+                            let live_status = status_snap.get(&prof.id).copied();
+                            let dot_color = live_status
+                                .map(|s| s.color())
+                                .unwrap_or_else(theme::text_muted);
+                            let sub = if prof.protocol == Protocol::Serial {
+                                "Serial".to_string()
+                            } else {
+                                format!("{}@{}:{}", prof.username, prof.host, prof.port)
+                            };
+                            div()
+                                .id(SharedString::from(format!("split-prof-{}", prof.id)))
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(theme::bg_base())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w_0()
+                                        .child(os_icon_badge(OsKind::detect(&prof), 16.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_primary())
+                                                        .truncate()
+                                                        .child(prof.name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .truncate()
+                                                        .child(sub),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(dot_color),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.split_picker_open = false;
+                                        this.sidebar_host_focused = false;
+                                        this.connect_profile(prof_go.clone(), true, cx);
+                                    }),
+                                )
+                        }))
+                        .child(
+                            div()
+                                .pt(px(6.0))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .child(tr("本地终端", "Local Shells")),
+                        )
+                        .children(local_shells_snap.into_iter().map(|sh| {
+                            let sh_id = sh.id.clone();
+                            let sh_label = sh.name.clone();
+                            let sh_spec = sh.clone();
+                            div()
+                                .id(SharedString::from(format!("split-local-{sh_id}")))
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(theme::bg_base())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon(Icon::Terminal, 14.0, theme::accent_mint()))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme::text_primary())
+                                        .truncate()
+                                        .child(sh_label),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.split_picker_open = false;
+                                        this.sidebar_host_focused = false;
+                                        let creds = OpenCredentials {
+                                            local_shell: Some(sh_spec.clone()),
+                                            ..Default::default()
+                                        };
+                                        this.launch_session(None, creds, true, cx);
+                                    }),
+                                )
+                        })),
                 ))
             })
             // Rename Tab Modal (Fixed 420x200)
