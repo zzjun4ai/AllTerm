@@ -37,7 +37,7 @@ pub fn render_settings_page(
         (SettingsTab::Sftp, "SFTP"),
         (SettingsTab::Highlight, tr("关键字高亮", "Highlight")),
         (SettingsTab::Keybindings, tr("键盘快捷键", "Shortcuts")),
-        (SettingsTab::Sync, tr("WebDAV 同步", "WebDAV")),
+        (SettingsTab::Sync, tr("云同步", "Sync")),
         (SettingsTab::App, tr("应用", "App")),
         (SettingsTab::About, tr("关于", "About")),
     ];
@@ -875,6 +875,8 @@ pub fn render_settings_page(
                             ))
                         })
                         .when(active_tab == SettingsTab::Sync, |el| {
+                            use allterm_core::store::SyncProvider;
+                            let provider = app.sync_provider;
                             let has_e2ee_pass = !app
                                 .webdav_e2ee_input
                                 .read(cx)
@@ -882,28 +884,125 @@ pub fn render_settings_page(
                                 .trim()
                                 .is_empty();
                             let secret_blocked = app.webdav_include_secrets && !has_e2ee_pass;
+                            let section_title = match provider {
+                                SyncProvider::Webdav => tr("云同步 · WebDAV", "Cloud Sync · WebDAV"),
+                                SyncProvider::S3 => tr("云同步 · S3 对象存储", "Cloud Sync · S3 Storage"),
+                                SyncProvider::GithubGist => tr("云同步 · GitHub Gist", "Cloud Sync · GitHub Gist"),
+                                SyncProvider::GithubRepo => tr("云同步 · GitHub 私有仓库", "Cloud Sync · GitHub Repo"),
+                            };
+                            let provider_hint = match provider {
+                                SyncProvider::Webdav => tr(
+                                    "同步文件保存在所填目录下的 AllTerm/allterm-config.json（支持鼠标选择与 Ctrl+A/C/V 编辑）",
+                                    "Synced to AllTerm/allterm-config.json under the configured URL.",
+                                ),
+                                SyncProvider::S3 => tr(
+                                    "兼容 Cloudflare R2、AWS S3、阿里云 OSS、腾讯云 COS、Backblaze B2、MinIO 等，使用 AWS SigV4 签名",
+                                    "Compatible with R2, AWS S3, OSS, COS, B2, and MinIO via AWS SigV4.",
+                                ),
+                                SyncProvider::GithubGist => tr(
+                                    "使用 GitHub PAT（需 gist 权限）；Gist ID 留空将在首次上传时自动创建私有 Gist",
+                                    "Requires a GitHub PAT with `gist` scope; empty Gist ID auto-creates a private Gist.",
+                                ),
+                                SyncProvider::GithubRepo => tr(
+                                    "使用 GitHub PAT（需 repo 权限），同步至指定私有仓库文件，天然支持 Git 历史回滚",
+                                    "Requires a GitHub PAT with `repo` scope; full Git commit history included.",
+                                ),
+                            };
                             el.child(section_block(
-                                tr("WebDAV 服务器与加密同步", "WebDAV Server & Encrypted Sync"),
+                                section_title,
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .text_color(theme::text_muted())
-                                            .child(tr(
-                                                "同步文件保存在所填目录下的 AllTerm/allterm-config.json（支持鼠标选择与 Ctrl+A/C/V 编辑）",
-                                                "Synced to AllTerm/allterm-config.json under the configured URL.",
-                                            )),
-                                    )
-                                    .child(labeled_input(tr("WebDAV 父目录地址", "WebDAV Base URL"), &app.webdav_url_input))
-                                    .child(labeled_input(tr("用户名", "Username"), &app.webdav_user_input))
-                                    .child(labeled_input(
-                                        tr("密码 / 应用密码（留空保留已保存密码）", "Password (leave empty to keep existing)"),
-                                        &app.webdav_pass_input,
+                                    .child(setting_row(
+                                        tr("同步协议", "Sync Protocol"),
+                                        div().flex().flex_wrap().gap(px(6.0)).children(
+                                            [
+                                                (SyncProvider::Webdav, "WebDAV"),
+                                                (SyncProvider::S3, tr("S3 对象存储", "S3 Storage")),
+                                                (SyncProvider::GithubGist, "GitHub Gist"),
+                                                (SyncProvider::GithubRepo, tr("GitHub 仓库", "GitHub Repo")),
+                                            ]
+                                            .into_iter()
+                                            .map(|(p, lbl)| {
+                                                setting_pill(
+                                                    &format!("sp-sync-prov-{}", p.short_label()),
+                                                    lbl,
+                                                    provider == p,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.sync_provider = p;
+                                                        let _ = this.bridge.core.sync.set_provider(&this.bridge.core.store, p);
+                                                        this.webdav_status = None;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            }),
+                                        ),
                                     ))
+                                    .child(div().text_color(theme::text_muted()).child(provider_hint))
+                                    // WebDAV fields
+                                    .when(provider == SyncProvider::Webdav, |el| {
+                                        el.child(labeled_input(tr("WebDAV 父目录地址", "WebDAV Base URL"), &app.webdav_url_input))
+                                            .child(labeled_input(tr("用户名", "Username"), &app.webdav_user_input))
+                                            .child(labeled_input(
+                                                tr("密码 / 应用密码（留空保留已保存密码）", "Password (leave empty to keep existing)"),
+                                                &app.webdav_pass_input,
+                                            ))
+                                    })
+                                    // S3-compatible fields
+                                    .when(provider == SyncProvider::S3, |el| {
+                                        el.child(labeled_input(tr("Endpoint 地址", "Endpoint URL"), &app.s3_endpoint_input))
+                                            .child(labeled_input(tr("Region 区域（R2 填 auto）", "Region (use auto for R2)"), &app.s3_region_input))
+                                            .child(labeled_input("Bucket", &app.s3_bucket_input))
+                                            .child(labeled_input(tr("对象路径 (Object Key)", "Object Key"), &app.s3_key_input))
+                                            .child(labeled_input("Access Key ID", &app.s3_ak_input))
+                                            .child(labeled_input(
+                                                tr("Secret Access Key（留空保留已保存密钥）", "Secret Access Key (leave empty to keep saved)"),
+                                                &app.s3_sk_input,
+                                            ))
+                                            .child(setting_row(
+                                                tr("Path-Style 寻址（MinIO/R2 推荐开启）", "Path-Style Addressing"),
+                                                toggle_pills(
+                                                    "sp-s3-ps",
+                                                    app.s3_path_style,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.s3_path_style = true;
+                                                        cx.notify();
+                                                    }),
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.s3_path_style = false;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            ))
+                                    })
+                                    // GitHub Gist fields
+                                    .when(provider == SyncProvider::GithubGist, |el| {
+                                        el.child(labeled_input(
+                                            tr("GitHub Token (PAT，留空保留已保存)", "GitHub PAT (leave empty to keep saved)"),
+                                            &app.gh_token_input,
+                                        ))
+                                        .child(labeled_input(
+                                            tr("Gist ID（留空自动创建私有 Gist）", "Gist ID (empty to auto-create)"),
+                                            &app.gh_gist_id_input,
+                                        ))
+                                        .child(labeled_input(tr("文件名", "File Name"), &app.gh_path_input))
+                                        .child(labeled_input("API Base URL", &app.gh_api_base_input))
+                                    })
+                                    // GitHub Repo fields
+                                    .when(provider == SyncProvider::GithubRepo, |el| {
+                                        el.child(labeled_input(
+                                            tr("GitHub Token (PAT，留空保留已保存)", "GitHub PAT (leave empty to keep saved)"),
+                                            &app.gh_token_input,
+                                        ))
+                                        .child(labeled_input(tr("私有仓库 (owner/repo)", "Private Repo (owner/repo)"), &app.gh_repo_input))
+                                        .child(labeled_input(tr("分支名 (Branch)", "Branch"), &app.gh_branch_input))
+                                        .child(labeled_input(tr("文件路径 (File Path)", "File Path"), &app.gh_path_input))
+                                        .child(labeled_input("API Base URL", &app.gh_api_base_input))
+                                    })
+                                    // Shared E2EE & policy controls
                                     .child(labeled_input(
-                                        tr("端到端加密口令（AES-256-GCM）", "E2EE Passphrase (AES-256-GCM)"),
+                                        tr("端到端加密口令（AES-256-GCM，可选）", "E2EE Passphrase (AES-256-GCM, optional)"),
                                         &app.webdav_e2ee_input,
                                     ))
                                     .child(setting_row(
@@ -979,32 +1078,107 @@ pub fn render_settings_page(
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .gap(px(8.0))
                                             .child(action_btn(
                                                 "sp-dav-save",
                                                 tr("保存设置", "Save Settings"),
                                                 false,
                                                 cx.listener(|this, _, _, cx| {
-                                                    let url = this.webdav_url_input.read(cx).text().to_string();
-                                                    let user = this.webdav_user_input.read(cx).text().to_string();
-                                                    let pass = this.webdav_pass_input.read(cx).text().to_string();
-                                                    let val = serde_json::json!({
-                                                        "url": url,
-                                                        "username": user,
-                                                        "password": pass,
-                                                        "autoUpload": this.webdav_auto_upload,
-                                                        "conflictPolicy": this.webdav_conflict_policy,
-                                                    });
-                                                    match this.bridge.core.dav.save(&this.bridge.core.store, val) {
-                                                        Ok(_) => {
-                                                            this.webdav_url = url;
-                                                            this.webdav_user = user;
-                                                            this.webdav_pass_input.update(cx, |i, icx| i.clear(icx));
-                                                            this.webdav_status = Some(tr("WebDAV 设置已保存", "WebDAV settings saved").into());
+                                                    let res = match this.sync_provider {
+                                                        SyncProvider::Webdav => {
+                                                            let url = this.webdav_url_input.read(cx).text().to_string();
+                                                            let user = this.webdav_user_input.read(cx).text().to_string();
+                                                            let pass = this.webdav_pass_input.read(cx).text().to_string();
+                                                            let val = serde_json::json!({
+                                                                "url": url,
+                                                                "username": user,
+                                                                "password": pass,
+                                                                "autoUpload": this.webdav_auto_upload,
+                                                                "conflictPolicy": this.webdav_conflict_policy,
+                                                            });
+                                                            this.bridge.core.dav.save(&this.bridge.core.store, val).map(|_| {
+                                                                this.webdav_url = url;
+                                                                this.webdav_user = user;
+                                                                this.webdav_pass_input.update(cx, |i, icx| i.clear(icx));
+                                                                let _ = this.bridge.core.sync.set_provider(&this.bridge.core.store, SyncProvider::Webdav);
+                                                                tr("WebDAV 同步设置已保存", "WebDAV sync settings saved").to_string()
+                                                            })
                                                         }
-                                                        Err(e) => this.webdav_status = Some(e),
-                                                    }
+                                                        SyncProvider::S3 => {
+                                                            let val = serde_json::json!({
+                                                                "endpoint": this.s3_endpoint_input.read(cx).text().to_string(),
+                                                                "region": this.s3_region_input.read(cx).text().to_string(),
+                                                                "bucket": this.s3_bucket_input.read(cx).text().to_string(),
+                                                                "objectKey": this.s3_key_input.read(cx).text().to_string(),
+                                                                "accessKeyId": this.s3_ak_input.read(cx).text().to_string(),
+                                                                "secretAccessKey": this.s3_sk_input.read(cx).text().to_string(),
+                                                                "pathStyle": this.s3_path_style,
+                                                                "autoUpload": this.webdav_auto_upload,
+                                                                "conflictPolicy": this.webdav_conflict_policy,
+                                                            });
+                                                            this.bridge.core.sync.save_s3(&this.bridge.core.store, val).map(|v| {
+                                                                this.s3_sk_input.update(cx, |i, icx| i.clear(icx));
+                                                                v["message"].as_str().unwrap_or("S3 设置已保存").to_string()
+                                                            })
+                                                        }
+                                                        SyncProvider::GithubGist | SyncProvider::GithubRepo => {
+                                                            let val = serde_json::json!({
+                                                                "token": this.gh_token_input.read(cx).text().to_string(),
+                                                                "gistId": this.gh_gist_id_input.read(cx).text().to_string(),
+                                                                "repo": this.gh_repo_input.read(cx).text().to_string(),
+                                                                "branch": this.gh_branch_input.read(cx).text().to_string(),
+                                                                "filePath": this.gh_path_input.read(cx).text().to_string(),
+                                                                "apiBase": this.gh_api_base_input.read(cx).text().to_string(),
+                                                                "autoUpload": this.webdav_auto_upload,
+                                                                "conflictPolicy": this.webdav_conflict_policy,
+                                                            });
+                                                            this.bridge.core.sync.save_github(&this.bridge.core.store, this.sync_provider, val).map(|v| {
+                                                                this.gh_token_input.update(cx, |i, icx| i.clear(icx));
+                                                                v["message"].as_str().unwrap_or("GitHub 设置已保存").to_string()
+                                                            })
+                                                        }
+                                                    };
+                                                    this.webdav_status = Some(match res {
+                                                        Ok(msg) => msg,
+                                                        Err(e) => e,
+                                                    });
                                                     cx.notify();
+                                                }),
+                                            ))
+                                            .child(action_btn(
+                                                "sp-dav-test",
+                                                tr("测试连接", "Test"),
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let bridge = this.bridge.clone();
+                                                    let bridge_task = bridge.clone();
+                                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                                    bridge.spawn_tokio(async move {
+                                                        let res = bridge_task
+                                                            .core
+                                                            .sync
+                                                            .sync_with_options(
+                                                                &bridge_task.core.dav,
+                                                                bridge_task.core.store.clone(),
+                                                                "test",
+                                                                None,
+                                                                false,
+                                                            )
+                                                            .await;
+                                                        let _ = tx.send(res);
+                                                    });
+                                                    cx.spawn(async move |this, cx| {
+                                                        if let Ok(res) = rx.await {
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                app.webdav_status = Some(match res {
+                                                                    Ok(v) => v["message"].as_str().unwrap_or("连接成功").to_string(),
+                                                                    Err(e) => e,
+                                                                });
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    }).detach();
                                                 }),
                                             ))
                                             .child(action_btn(
@@ -1030,12 +1204,29 @@ pub fn render_settings_page(
                                                     let (tx, rx) = tokio::sync::oneshot::channel();
                                                     bridge.spawn_tokio(async move {
                                                         let p = (!pass.is_empty()).then_some(pass.as_str());
-                                                        let res = bridge_task.core.dav.sync_with_options(bridge_task.core.store.clone(), "upload", p, inc).await;
+                                                        let res = bridge_task
+                                                            .core
+                                                            .sync
+                                                            .sync_with_options(
+                                                                &bridge_task.core.dav,
+                                                                bridge_task.core.store.clone(),
+                                                                "upload",
+                                                                p,
+                                                                inc,
+                                                            )
+                                                            .await;
                                                         let _ = tx.send(res);
                                                     });
                                                     cx.spawn(async move |this, cx| {
                                                         if let Ok(res) = rx.await {
                                                             let _ = this.update(cx, |app, cx| {
+                                                                if let Ok(ref v) = res {
+                                                                    if let Some(gid) = v["gistId"].as_str().filter(|s| !s.is_empty()) {
+                                                                        app.gh_gist_id_input.update(cx, |inp, icx| {
+                                                                            inp.set_text(gid.to_string(), icx);
+                                                                        });
+                                                                    }
+                                                                }
                                                                 app.webdav_status = Some(match res {
                                                                     Ok(v) => v["message"].as_str().unwrap_or("已同步").to_string(),
                                                                     Err(e) => e,
@@ -1057,7 +1248,17 @@ pub fn render_settings_page(
                                                     let (tx, rx) = tokio::sync::oneshot::channel();
                                                     bridge.spawn_tokio(async move {
                                                         let p = (!pass.is_empty()).then_some(pass.as_str());
-                                                        let res = bridge_task.core.dav.sync_with_options(bridge_task.core.store.clone(), "download", p, true).await;
+                                                        let res = bridge_task
+                                                            .core
+                                                            .sync
+                                                            .sync_with_options(
+                                                                &bridge_task.core.dav,
+                                                                bridge_task.core.store.clone(),
+                                                                "download",
+                                                                p,
+                                                                true,
+                                                            )
+                                                            .await;
                                                         let _ = tx.send(res);
                                                     });
                                                     cx.spawn(async move |this, cx| {
@@ -1066,6 +1267,7 @@ pub fn render_settings_page(
                                                                 match res {
                                                                     Ok(v) => {
                                                                         app.reload_profiles();
+                                                                        app.apply_restored_preferences(cx);
                                                                         app.webdav_status = Some(v["message"].as_str().unwrap_or("已恢复").to_string());
                                                                     }
                                                                     Err(e) => app.webdav_status = Some(e),
@@ -1295,9 +1497,9 @@ pub fn render_settings_page(
                                     .child(format!("{} {root_str}", tr("数据目录:", "Data Dir:")))
                                     .child(format!("{} {logs_str}", tr("日志目录:", "Logs Dir:")))
                                     .child(if is_en() {
-                                        "Zero telemetry. Credentials are encrypted with Windows DPAPI and only leave the device when WebDAV E2EE password sync is explicitly enabled."
+                                        "Zero telemetry. Credentials are encrypted with Windows DPAPI and only leave the device when Cloud Sync (WebDAV / S3 / GitHub) E2EE password sync is explicitly enabled."
                                     } else {
-                                        "零遥测收集。本机凭据使用 Windows DPAPI 加密保存；仅在你显式开启「上传连接密码」并设置端到端加密口令时才会加密上传至 WebDAV。"
+                                        "零遥测收集。本机凭据使用 Windows DPAPI 加密保存；仅在你显式开启「上传连接密码」并设置端到端加密口令时才会加密上传至云同步服务（WebDAV / S3 / GitHub）。"
                                     }),
                             ))
                         }),

@@ -425,6 +425,20 @@ pub struct AllTermApp {
     pub webdav_user_input: Entity<TextInput>,
     pub webdav_pass_input: Entity<TextInput>,
     pub webdav_e2ee_input: Entity<TextInput>,
+    pub sync_provider: allterm_core::store::SyncProvider,
+    pub s3_path_style: bool,
+    pub s3_endpoint_input: Entity<TextInput>,
+    pub s3_region_input: Entity<TextInput>,
+    pub s3_bucket_input: Entity<TextInput>,
+    pub s3_key_input: Entity<TextInput>,
+    pub s3_ak_input: Entity<TextInput>,
+    pub s3_sk_input: Entity<TextInput>,
+    pub gh_token_input: Entity<TextInput>,
+    pub gh_gist_id_input: Entity<TextInput>,
+    pub gh_repo_input: Entity<TextInput>,
+    pub gh_branch_input: Entity<TextInput>,
+    pub gh_path_input: Entity<TextInput>,
+    pub gh_api_base_input: Entity<TextInput>,
     pub sync_tx: tokio::sync::mpsc::Sender<SyncTrigger>,
     pub updater_cfg: UpdaterConfig,
     pub updater_mirror_input: String,
@@ -453,6 +467,7 @@ impl AllTermApp {
         let profiles = cfg.profiles;
         let groups = cfg.groups;
         let dav_cfg = cfg.webdav;
+        let sync_cfg = cfg.sync;
         let prefs = cfg.preferences;
         theme::apply_preferences(&prefs);
         bridge
@@ -521,6 +536,68 @@ impl AllTermApp {
                 .with_placeholder(tr("端到端加密口令 (AES-256-GCM)", "E2EE Passphrase"))
                 .with_masked(true)
         });
+        let s3_cfg = sync_cfg.s3.clone();
+        let gh_cfg = sync_cfg.github.clone();
+        let s3_endpoint_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("https://<account>.r2.cloudflarestorage.com")
+                .with_text(s3_cfg.endpoint)
+        });
+        let s3_region_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("auto / us-east-1 / cn-hangzhou")
+                .with_text(s3_cfg.region)
+        });
+        let s3_bucket_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("my-allterm-bucket")
+                .with_text(s3_cfg.bucket)
+        });
+        let s3_key_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("AllTerm/allterm-config.json")
+                .with_text(s3_cfg.object_key)
+        });
+        let s3_ak_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("Access Key ID")
+                .with_text(s3_cfg.access_key_id)
+        });
+        let s3_sk_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder(tr("留空保留已保存 Secret Key", "Leave empty to keep saved"))
+                .with_masked(true)
+        });
+        let gh_token_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder(tr("Personal Access Token (留空保留)", "PAT (leave empty to keep saved)"))
+                .with_masked(true)
+        });
+        let gh_gist_id_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder(tr("留空将在首次上传时自动创建私有 Gist", "Empty = auto-create private Gist"))
+                .with_text(gh_cfg.gist_id)
+        });
+        let gh_repo_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("owner/allterm-sync")
+                .with_text(gh_cfg.repo)
+        });
+        let gh_branch_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("main")
+                .with_text(gh_cfg.branch)
+        });
+        let gh_path_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("allterm-config.json")
+                .with_text(gh_cfg.file_path)
+        });
+        let gh_api_base_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("https://api.github.com")
+                .with_text(gh_cfg.api_base)
+        });
         let mirror_init = updater_mirror_input.clone();
         let updater_mirror_input_box = cx.new(|cx| {
             TextInput::new(cx)
@@ -563,10 +640,16 @@ impl AllTermApp {
         })
         .detach();
 
-        // Trailing-edge debounced WebDAV auto-upload scheduler (06-webdav-auto-sync.md)
+        // Trailing-edge debounced multi-protocol Cloud Sync auto-upload scheduler
         let (sync_tx, sync_rx) = tokio::sync::mpsc::channel::<SyncTrigger>(16);
-        let debounce_secs = dav_cfg.as_ref().map(|d| d.debounce_secs).unwrap_or(3);
-        let interval_mins = dav_cfg.as_ref().map(|d| d.interval_mins).unwrap_or(15);
+        let debounce_secs = dav_cfg
+            .as_ref()
+            .map(|d| d.debounce_secs)
+            .unwrap_or(sync_cfg.debounce_secs);
+        let interval_mins = dav_cfg
+            .as_ref()
+            .map(|d| d.interval_mins)
+            .unwrap_or(sync_cfg.interval_mins);
         let sync_bridge = bridge.clone();
         bridge.spawn_tokio(async move {
             run_auto_upload_loop(sync_rx, debounce_secs, interval_mins, move || {
@@ -574,8 +657,13 @@ impl AllTermApp {
                 async move {
                     let _ = b
                         .core
-                        .dav
-                        .auto_upload(b.core.store.clone(), Some(&b.core.paths.conflicts_dir), None)
+                        .sync
+                        .auto_upload(
+                            &b.core.dav,
+                            b.core.store.clone(),
+                            Some(&b.core.paths.conflicts_dir),
+                            None,
+                        )
                         .await;
                 }
             })
@@ -737,17 +825,39 @@ impl AllTermApp {
             webdav_user: dav_cfg.as_ref().map(|d| d.username.clone()).unwrap_or_default(),
             webdav_pass: String::new(),
             webdav_e2ee_pass: String::new(),
-            webdav_auto_upload: dav_cfg.as_ref().map(|d| d.auto_upload).unwrap_or(false),
+            webdav_auto_upload: if sync_cfg.provider == allterm_core::store::SyncProvider::Webdav {
+                dav_cfg.as_ref().map(|d| d.auto_upload).unwrap_or(false)
+            } else {
+                sync_cfg.auto_upload
+            },
             webdav_include_secrets: false,
-            webdav_conflict_policy: dav_cfg
-                .as_ref()
-                .map(|d| d.conflict_policy.clone())
-                .unwrap_or_else(|| "keep_both".into()),
+            webdav_conflict_policy: if sync_cfg.provider == allterm_core::store::SyncProvider::Webdav {
+                dav_cfg
+                    .as_ref()
+                    .map(|d| d.conflict_policy.clone())
+                    .unwrap_or_else(|| "keep_both".into())
+            } else {
+                sync_cfg.conflict_policy
+            },
             webdav_status: None,
             webdav_url_input,
             webdav_user_input,
             webdav_pass_input,
             webdav_e2ee_input,
+            sync_provider: sync_cfg.provider,
+            s3_path_style: sync_cfg.s3.path_style,
+            s3_endpoint_input,
+            s3_region_input,
+            s3_bucket_input,
+            s3_key_input,
+            s3_ak_input,
+            s3_sk_input,
+            gh_token_input,
+            gh_gist_id_input,
+            gh_repo_input,
+            gh_branch_input,
+            gh_path_input,
+            gh_api_base_input,
             sync_tx,
             updater_cfg,
             updater_mirror_input,
@@ -881,9 +991,31 @@ impl AllTermApp {
         }
     }
 
+    pub fn apply_restored_preferences(&mut self, cx: &mut Context<Self>) {
+        let restored_prefs = self.bridge.core.store.read().preferences;
+        theme::apply_preferences(&restored_prefs);
+        self.bridge
+            .core
+            .transfers
+            .set_concurrency(restored_prefs.transfer_concurrency as usize);
+        self.bridge
+            .core
+            .transfers
+            .set_conflict_policy(&restored_prefs.sftp_conflict_policy);
+        self.sidebar_width = restored_prefs.sidebar_width as f32;
+        self.sidebar_collapsed = restored_prefs.sidebar_collapsed;
+        self.files_view
+            .update(cx, |fv, fcx| fv.sync_from_preferences(fcx));
+    }
+
     pub fn trigger_auto_sync(&self) {
-        if self.webdav_auto_upload && !self.webdav_url.trim().is_empty() {
-            self.bridge.core.dav.mark_pending();
+        if self.webdav_auto_upload
+            && allterm_core::cloud_sync::CloudSync::is_configured(&self.bridge.core.store)
+        {
+            self.bridge
+                .core
+                .sync
+                .mark_pending(&self.bridge.core.dav, &self.bridge.core.store);
             let _ = self.sync_tx.try_send(SyncTrigger::LocalChanged);
         }
     }

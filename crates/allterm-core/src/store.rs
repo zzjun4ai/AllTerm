@@ -185,6 +185,101 @@ pub fn connection_chain(profile: &Profile, profiles: &[Profile]) -> Result<Vec<P
     chain.reverse();
     Ok(chain)
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncProvider {
+    #[default]
+    Webdav,
+    S3,
+    GithubGist,
+    GithubRepo,
+}
+impl SyncProvider {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Webdav => "WebDAV",
+            Self::S3 => "S3",
+            Self::GithubGist => "Gist",
+            Self::GithubRepo => "GitHub",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct S3Settings {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub object_key: String,
+    pub access_key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_access_key: Option<String>,
+    pub path_style: bool,
+}
+impl Default for S3Settings {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            region: "auto".into(),
+            bucket: String::new(),
+            object_key: "AllTerm/allterm-config.json".into(),
+            access_key_id: String::new(),
+            secret_access_key: None,
+            path_style: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GithubSyncSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    pub gist_id: String,
+    pub repo: String,
+    pub branch: String,
+    pub file_path: String,
+    pub api_base: String,
+}
+impl Default for GithubSyncSettings {
+    fn default() -> Self {
+        Self {
+            token: None,
+            gist_id: String::new(),
+            repo: String::new(),
+            branch: "main".into(),
+            file_path: "allterm-config.json".into(),
+            api_base: "https://api.github.com".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SyncSettings {
+    pub provider: SyncProvider,
+    pub auto_upload: bool,
+    pub debounce_secs: u64,
+    pub interval_mins: u64,
+    pub conflict_policy: String,
+    pub s3: S3Settings,
+    pub github: GithubSyncSettings,
+}
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            provider: SyncProvider::Webdav,
+            auto_upload: false,
+            debounce_secs: 3,
+            interval_mins: 15,
+            conflict_policy: "keep_both".into(),
+            s3: S3Settings::default(),
+            github: GithubSyncSettings::default(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DavSettings {
@@ -371,6 +466,8 @@ pub struct Config {
     pub secrets: HashMap<String, String>,
     #[serde(default)]
     pub webdav: Option<DavSettings>,
+    #[serde(default)]
+    pub sync: SyncSettings,
     #[serde(default)]
     pub preferences: Preferences,
 }

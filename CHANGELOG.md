@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.5 (2026-12-26)
+
+### 新增与优化
+- **多协议云同步（Cloud Sync）**：
+  - 在原有 **WebDAV** 基础上，新增 **S3 兼容对象存储**（支持 Cloudflare R2 / AWS S3 / 阿里云 OSS / 腾讯云 COS / Backblaze B2 / MinIO，内置无额外依赖的 AWS SigV4 签名，支持 Path-Style 与 Virtual-Hosted 寻址）。
+  - 新增 **GitHub Gist**（支持留空 Gist ID 首次自动创建私有 Gist）与 **GitHub 私有仓库**（天然支持 Git 提交历史回滚）。
+  - 所有协议共享全量配置快照（连接、分组、外观/终端/SFTP/快捷键偏好与书签）、AES-256-GCM 端到端加密口令、防抖自动上传与冲突策略，且 Secret Key / Token 均使用 Windows DPAPI 加密保存。
+  - 设置页新增「测试连接」按钮；底部状态栏与设置页文案升级为按当前协议动态显示（如 `S3: 已同步`、`Gist: 正在上传...`、`GitHub: 已就绪`、`WebDAV: 已就绪`、`同步: 未配置`）。
+  - 恢复任意云端配置后立即生效（自动刷新主题、字体、传输并发/冲突策略与文件视图设置）。
+
 ## 0.3.4 (2026-12-25)
 
 ### 新增与优化

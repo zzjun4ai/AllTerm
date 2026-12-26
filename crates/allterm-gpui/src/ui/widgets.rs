@@ -313,17 +313,18 @@ pub fn modal_backdrop_sized(
         )
 }
 
-/// Restrained flat WebDAV sync badge for the bottom-left status bar (`06-webdav-auto-sync.md` §7).
+/// Restrained flat multi-protocol sync badge for the bottom-left status bar.
 pub fn sync_badge(
     status: &SyncStatus,
-    has_webdav: bool,
+    provider_label: &str,
+    is_configured: bool,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let (dot_color, label, tooltip_msg): (Hsla, String, &'static str) = match status {
         SyncStatus::Syncing => (
             theme::accent_blue(),
-            tr("WebDAV: 正在上传...", "WebDAV: Syncing...").to_string(),
-            tr("正在同步配置到 WebDAV", "Syncing configuration to WebDAV"),
+            format!("{provider_label}: {}", tr("正在上传...", "Syncing...")),
+            tr("正在同步配置到云端", "Syncing configuration to cloud"),
         ),
         SyncStatus::Synced { timestamp_secs, .. } => {
             let now = SystemTime::now()
@@ -338,33 +339,33 @@ pub fn sync_badge(
             };
             (
                 theme::status_ok(),
-                format!("WebDAV: {} · {ago}", tr("已同步", "Synced")),
-                tr("点击打开 WebDAV 同步设置", "Click to open WebDAV sync settings"),
+                format!("{provider_label}: {} · {ago}", tr("已同步", "Synced")),
+                tr("点击打开云同步设置", "Click to open Cloud Sync settings"),
             )
         }
         SyncStatus::Pending(n) => (
             theme::status_warn(),
-            format!("WebDAV: {} ({n})", tr("待同步", "Pending")),
+            format!("{provider_label}: {} ({n})", tr("待同步", "Pending")),
             tr("有本地变更等待自动上传", "Local changes queued for auto-upload"),
         ),
         SyncStatus::Error(_) => (
             theme::status_crit(),
-            tr("WebDAV: 同步失败", "WebDAV: Sync Failed").to_string(),
+            format!("{provider_label}: {}", tr("同步失败", "Sync Failed")),
             tr("同步失败或冲突，点击查看设置", "Sync failed or conflicted, click to inspect"),
         ),
         SyncStatus::Idle => (
             theme::text_muted(),
-            if has_webdav {
-                tr("WebDAV: 已就绪", "WebDAV: Ready").to_string()
+            if is_configured {
+                format!("{provider_label}: {}", tr("已就绪", "Ready"))
             } else {
-                tr("WebDAV: 未配置", "WebDAV: Off").to_string()
+                format!("{provider_label}: {}", tr("未配置", "Off"))
             },
-            tr("点击配置或立即同步 WebDAV", "Click to configure or sync WebDAV"),
+            tr("点击配置或立即同步", "Click to configure or sync now"),
         ),
     };
 
     div()
-        .id("sb-webdav-badge")
+        .id("sb-sync-badge")
         .px(px(6.0))
         .py(px(1.0))
         .rounded(px(4.0))

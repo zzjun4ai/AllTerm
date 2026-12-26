@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod authentication;
+pub mod cloud_sync;
 pub mod desktop;
 pub mod files;
 pub mod ftp;
@@ -27,6 +28,7 @@ pub struct CoreApp {
     pub store: Arc<store::Store>,
     pub sessions: Arc<sessions::Sessions>,
     pub dav: webdav::Dav,
+    pub sync: cloud_sync::CloudSync,
     pub transfers: Arc<transfers::Transfers>,
     pub monitor: Arc<monitor::MonitorService>,
 }
@@ -54,6 +56,7 @@ impl CoreApp {
             store,
             sessions: Arc::new(sessions::Sessions::default()),
             dav: webdav::Dav::new(),
+            sync: cloud_sync::CloudSync::new(),
             transfers: Arc::new(transfers::Transfers::default()),
             monitor: Arc::new(monitor::MonitorService::default()),
         })

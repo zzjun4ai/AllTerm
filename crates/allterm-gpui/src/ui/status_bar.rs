@@ -10,7 +10,7 @@ use gpui::{div, prelude::*, px, Context, MouseButton};
 pub type FocusedStatusInfo = (String, Protocol, SessionStatus, Option<(u16, u16)>, bool);
 
 /// Standardized 24px flat status bar following `02-ui-design-system.md`:
-/// - Left: WebDAV SyncBadge + Update Available pill + active session / ready summary
+/// - Left: SyncBadge (WebDAV / S3 / Gist / GitHub) + Update Available pill + active session / ready summary
 /// - Right: GPU summary pill + Server CPU% + terminal grid size + Encoding + Term type
 pub fn render_status_bar(
     app: &AllTermApp,
@@ -18,8 +18,18 @@ pub fn render_status_bar(
     active_ssh_count: usize,
     cx: &mut Context<AllTermApp>,
 ) -> impl IntoElement {
-    let dav_status = app.bridge.core.dav.status();
-    let has_webdav = !app.webdav_url.trim().is_empty();
+    let sync_status = app
+        .bridge
+        .core
+        .sync
+        .status(&app.bridge.core.dav, &app.bridge.core.store);
+    let sync_configured =
+        allterm_core::cloud_sync::CloudSync::is_configured(&app.bridge.core.store);
+    let provider_label = if sync_configured {
+        app.sync_provider.short_label()
+    } else {
+        tr("同步", "Sync")
+    };
     let update_tag = app
         .update_releases
         .first()
@@ -75,8 +85,9 @@ pub fn render_status_bar(
                 .items_center()
                 .gap(px(8.0))
                 .child(sync_badge(
-                    &dav_status,
-                    has_webdav,
+                    &sync_status,
+                    provider_label,
+                    sync_configured,
                     cx.listener(|this, _, _, cx| {
                         this.section = crate::app::ActiveSection::Settings;
                         this.settings_tab = SettingsTab::Sync;
